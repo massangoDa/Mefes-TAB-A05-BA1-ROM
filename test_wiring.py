@@ -244,7 +244,7 @@ class GuiWordingTest(unittest.TestCase):
                       "あとは確認の2つにチェック"):
             self.assertNotIn(stale, src)
         self.assertIn("QGraphicsDropShadowEffect", src)
-        self.assertIn("target = self.detect_btn", src)
+        self.assertNotIn("target = self.detect_btn", src)
         self.assertIn("target = self.verify_btn", src)
         self.assertIn("target = self.install_btn", src)
         # Glow colour differs from the blue buttons (orange).
@@ -298,3 +298,20 @@ class LogFlowTest(unittest.TestCase):
         self.assertIn("def _scroll_log_to_bottom(self):", src)
         self.assertIn("bar.setValue(bar.maximum())", src)
         self.assertIn("self._scroll_log_to_bottom()", src)
+
+
+class AutoDetectTest(unittest.TestCase):
+    """Device search is automatic; button is manual retry only."""
+
+    def test_auto_detect_wiring(self):
+        src = (HERE / "mefes_installer.py").read_text(encoding="utf-8")
+        self.assertIn("QTimer.singleShot(300, self._start_auto_detect)", src)
+        self.assertIn("self._detect_timer.setInterval(2000)", src)
+        self.assertIn("self._detect_timer.timeout.connect(", src)
+        self.assertIn('QPushButton("もう一度探す")', src)
+        self.assertNotIn('QPushButton("端末を探す")', src)
+        self.assertIn("端末を探しています", src)
+        # Driver offer stays manual-only; polling never pops it.
+        self.assertIn("if manual and d.mode", src)
+        # Smoke runs never auto-detect a real device.
+        self.assertIn('Window(auto_detect="--smoke" not in sys.argv)', src)
