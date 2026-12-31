@@ -96,9 +96,9 @@
  ],
  "model": "TAB-A05-BA1",
  "name": "Mefes - TAB-A05-BA1 ROM",
- "notes": "Mefes - TAB-A05-BA1 ROM 2.2-avb31: stock vbmeta (no options) + vendor-mefes13-v4 + system-mefes13-avb31, verified on-device 2027-01-01. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM-); vendor/vbmeta are never redistributed: extracted from the user's device, vendor is patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) SHA pinned, still disabled pending on-device A/B, default OFF.",
+ "notes": "Mefes - TAB-A05-BA1 ROM 2.2-avb31: stock vbmeta (no options) + vendor-mefes13-v4 + system-mefes13-avb31, verified on-device 2027-01-01. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM); vendor/vbmeta are never redistributed: extracted from the user's device, vendor is patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) SHA pinned, still disabled pending on-device A/B, default OFF.",
  "product": "a05ba",
- "release_repo": "massangoDa/Mefes-TAB-A05-BA1-ROM-",
+ "release_repo": "massangoDa/Mefes-TAB-A05-BA1-ROM",
  "release_tag": "v2.2-avb31",
  "root": {
   "enabled": false,
