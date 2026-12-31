@@ -1,0 +1,1780 @@
+#!/usr/bin/env python3
+"""Mefes GUI installer.
+
+Nothing is written until the user checks the confirmations and
+accepts the final confirmation dialog.  --plan prints the plan
+without a GUI and installs nothing.
+
+Run:  python3 mefes_installer.py [--manifest manifest.json]
+CLI:  python3 mefes_installer.py --plan [--wipe]   # print plan, no GUI
+      python3 mefes_installer.py --selftest        # core checks, no device
+      python3 mefes_installer.py --install-drivers # Windows driver step
+        (elevated; --dry-run prints the plan without installing)
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import math
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import installer_core as core
+from drivers import artifacts, linux_udev, platform_support, windows_drivers
+
+# Frozen onedir: __file__ points into _internal/, so the manifest and
+# images next to the executable are found via installer_base_dir().
+HERE = platform_support.installer_base_dir()
+
+
+DO_NOT_TOUCH_TEXT = (
+    "100%になるまで、チャレンジタッチには触らないでください。")
+
+# Lines the GUI log does not need: command echoes, raw fastboot
+# chatter, repeated waits, and details already shown elsewhere in
+# the window.  Failures and step progress always stay.  The full
+# log is still written to the log file by installer_core.
+_LOG_DROP_PREFIXES = (
+    "$ ", "(dry-run", "(案内)", "[log] 保存しました",
+    "[tools] adb/fastbootを確認しています",
+    "[device] 実行直前に再確認:",
+    "Sending ", "Writing ", "Resizing ", "Checking ",
+    "OKAY", "Finished.", "Erasing ",
+    "fastboot確認済み:", "fastboot到達:",
+    "BCBクリア確認:", "同梱APKを使用:", "公式配布元から取得:",
+    "起動待ち中…",
+)
+_LOG_DROP_CONTAINS = (
+    "platform-tools取得中", "完了を検出", "(SHA-256照合済み)",
+    "SHA-256 一致",
+)
+
+
+def display_log_lines(text):
+    """Trim a log message to the lines worth showing in the GUI."""
+    kept = []
+    for line in str(text).splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(_LOG_DROP_PREFIXES):
+            continue
+        if any(part in stripped for part in _LOG_DROP_CONTAINS):
+            continue
+        # Device state is already in the device card; only a
+        # detection failure is news.
+        if stripped.startswith("[device]") and "失敗" not in stripped:
+            continue
+        kept.append(line.rstrip())
+    return kept
+
+
+class ToolSetupError(RuntimeError):
+    """adb/fastboot could not be prepared; message is user-facing."""
+
+
+def resolve_tools(base_dir=HERE, fetch=True, log=None, os_name=None,
+                  ensure=None, find=None):
+    """Return {'adb': str, 'fastboot': str} before device detection.
+
+    fetch=True (real detect/install): first run downloads the pinned
+    official platform-tools into the per-user cache (never bundled,
+    Android SDK License) and verifies SHA-256.  Failure raises
+    ToolSetupError with the reason so the caller stops instead of
+    detecting with missing tools.
+    fetch=False (plan preview / --plan / --selftest): never downloads;
+    existing cache / next-to-installer / PATH tools are used, with
+    plain names as placeholders for display.
+    """
+    os_name = os_name or platform_support.detect_os()
+    if os_name not in ("windows", "linux"):
+        raise ToolSetupError(
+            f"このOS ({sys.platform}) には対応していません。"
+            "WindowsかLinuxで実行してください。")
+    if not platform_support.arch_supported(os_name):
+        raise ToolSetupError(
+            "このCPUアーキテクチャではGoogle公式platform-toolsが"
+            "動きません (x86_64専用)。x86_64のPCで実行してください。")
+    if fetch:
+        ensure = ensure or platform_support.ensure_platform_tools
+        shown = {"pct": -1}
+
+        def _progress(done, size):
+            # artifacts.download calls progress(done_bytes, total).
+            if not log or not size:
+                return
+            pct = int(done * 100 / size)
+            if pct >= shown["pct"] + 25 or pct == 100:
+                shown["pct"] = pct
+                log(f"[tools] platform-tools取得中 {pct}% "
+                    f"({done // 1048576}/{size // 1048576}MB)")
+
+        try:
+            if log:
+                log("[tools] adb/fastbootを確認しています"
+                    " (初回だけ公式platform-toolsを取得・検証)")
+            tools = ensure(os_name, Path(base_dir),
+                           progress=_progress if log else None)
+        except Exception as exc:
+            raise ToolSetupError(
+                "adb/fastboot (platform-tools) の準備に失敗しました: "
+                f"{exc}\n初回だけ公式配布元からの取得が必要です。"
+                "ネットワーク接続を確認して、もう一度試してください。"
+            ) from exc
+        return {name: str(path) for name, path in tools.items()}
+    find = find or platform_support.find_tools
+    found = find(os_name, Path(base_dir), artifacts.cache_dir_for(os_name))
+    return {name: str(path) if path else name
+            for name, path in found.items()}
+
+
+def safe_detect_device(adb, fastboot, detect=None):
+    """detect_device that never raises into a Qt slot.
+
+    USB contention (another tool flashing), a missing/hung adb, or
+    a decode error must come back as a plain "not found" message,
+    not kill the installer window.
+    """
+    detect = detect or core.detect_device
+    try:
+        return detect(adb, fastboot)
+    except Exception as exc:
+        return core.DeviceInfo(
+            mode="none",
+            detail=("端末を確認できませんでした。"
+                    "USBケーブルと、他のツールが端末を使っていないか"
+                    f"確認して、もう一度押してください。({exc})"))
+
+
+def offer_windows_drivers(confirm, log, fetch=None, relaunch=None,
+                          cache_dir=None):
+    """Unelevated fetch, then elevated --install-drivers relaunch.
+
+    Returns True if the elevated step was launched.  The driver
+    install itself runs in the elevated copy; this process only
+    guides.  Declining UAC or a fetch failure shows the manual
+    fallback instead of pretending success.
+    """
+    if not confirm():
+        log("[drivers] ドライバ導入を見送りました。")
+        return False
+    cache = cache_dir or artifacts.cache_dir_for("windows")
+    fetch = fetch or windows_drivers.fetch_driver_packages
+    try:
+        log("[drivers] 公式ドライバパッケージを取得・検証しています…")
+        fetch(cache)
+    except Exception as exc:
+        log(f"[drivers] ドライバ取得に失敗しました: {exc}")
+        log(windows_drivers.MANUAL_FALLBACK_JA)
+        return False
+    relaunch = relaunch or windows_drivers.relaunch_elevated
+    try:
+        launched = relaunch(["--install-drivers"])
+    except Exception as exc:
+        log(f"[drivers] 管理者権限での再起動に失敗しました: {exc}")
+        log(windows_drivers.MANUAL_FALLBACK_JA)
+        return False
+    if not launched:
+        log("[drivers] 管理者権限の許可が得られませんでした (UAC)。")
+        log(windows_drivers.MANUAL_FALLBACK_JA)
+        return False
+    log("[drivers] 管理者権限でドライバ導入を開始しました。"
+        "終わったら「端末を探す」をもう一度押してください。")
+    return True
+
+
+def offer_linux_udev(confirm, log, status=None, install=None,
+                     username=None):
+    """Offer one-time udev rules install when permission is missing.
+
+    Returns True if rules were installed (caller should re-detect).
+    The installer itself never runs as root; only the four commands
+    in linux_udev.install_plan run via pkexec/sudo.
+    """
+    status = status or linux_udev.check_status()
+    if status.ok:
+        return False
+    if not confirm():
+        log("[udev] udevルール導入を見送りました。"
+            "端末が見えない場合は権限不足の可能性があります。")
+        return False
+    install = install or linux_udev.install_rules
+    user = username or getpass.getuser()
+    try:
+        for line in install(user):
+            log(f"[udev] {line}")
+    except Exception as exc:
+        log(f"[udev] udevルール導入に失敗しました: {exc}")
+        return False
+    return True
+
+
+def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
+                        is_admin=None, relaunch=None, force_bind=None,
+                        cache_dir=None, out=print) -> int:
+    """--install-drivers: the elevated Windows driver step.
+
+    --dry-run prints the exact plan and installs nothing (also how
+    this is tested off-Windows).  Without admin rights it relaunches
+    itself elevated (UAC) and the main installer stays unelevated.
+    """
+    os_name = os_name or platform_support.detect_os()
+    cache = cache_dir or artifacts.cache_dir_for("windows")
+    plan = windows_drivers.driver_install_plan(cache)
+    if getattr(args, "dry_run", False):
+        out("ドライバ導入計画 (dry-run: 何も導入しません)")
+        for step in plan:
+            out(f"- {step.title}")
+            out(f"  {' '.join(step.argv)}")
+            if step.note:
+                out(f"  ({step.note})")
+        return 0
+    if os_name != "windows":
+        out("--install-drivers はWindows専用です。"
+            "Linuxではudevルールで権限を付けます。")
+        return 2
+    admin = (is_admin or windows_drivers.is_admin)()
+    if not admin:
+        relaunch = relaunch or windows_drivers.relaunch_elevated
+        if relaunch(["--install-drivers"]):
+            out("管理者権限でドライバ導入を開始しました (UAC)。")
+            return 0
+        out("管理者権限の許可が得られませんでした (UAC)。")
+        out(windows_drivers.MANUAL_FALLBACK_JA)
+        return 1
+    fetch = fetch or windows_drivers.fetch_driver_packages
+    try:
+        fetch(cache)
+    except Exception as exc:
+        out(f"ドライバ取得に失敗しました: {exc}")
+        out(windows_drivers.MANUAL_FALLBACK_JA)
+        return 1
+    run = runner or subprocess.run
+    bind = force_bind or windows_drivers.force_bind_google_inf
+    failures = []
+    for step in plan:
+        out(f"- {step.title}")
+        if step.argv and step.argv[0].startswith("<UpdateDriver"):
+            ok, err = bind(step.argv[1], Path(step.argv[2]))
+            out(f"  force-bind: ok={ok} error={err}")
+            if not ok:
+                failures.append(step.title)
+            continue
+        result = run(step.argv, capture_output=True, text=True)
+        out(f"  rc={result.returncode}")
+        if result.returncode != 0:
+            failures.append(step.title)
+            if getattr(result, "stderr", ""):
+                out(f"  {result.stderr.strip()}")
+    if failures:
+        out("一部失敗しました: " + ", ".join(failures))
+        out(windows_drivers.MANUAL_FALLBACK_JA)
+        return 1
+    out("ドライバ導入が完了しました。インストーラーに戻って"
+        "「端末を探す」を押してください。")
+    return 0
+
+
+def load_all(manifest_path: Path):
+    manifest = core.Manifest.load(manifest_path)
+    apps = core.load_apps(manifest_path)
+    return manifest, apps
+
+
+def full_plan(manifest, apps, base_dir, options, selected_apps, serial="",
+              tools=None):
+    tools = tools or {}
+    adb = tools.get("adb") or core.find_tool("adb", HERE) or "adb"
+    fastboot = (tools.get("fastboot")
+                or core.find_tool("fastboot", HERE) or "fastboot")
+    # Apps are fetched+verified BEFORE any destructive step; a fetch
+    # failure is partial success, never an OS-install failure.
+    steps = core.app_prefetch_steps(apps, selected_apps, base_dir / "apps")
+    steps += core.image_prefetch_steps(manifest, options)
+    # Flash paths: bundled/cache copies that already match; release
+    # images fetched by the prefetch step land in the ROM cache.
+    cache = core.default_rom_cache_dir(manifest)
+    image_paths = {}
+    for img in manifest.images:
+        try:
+            image_paths[img.partition] = core.resolve_image(
+                manifest, img, base_dir, cache, fetch=False)
+        except (FileNotFoundError, ValueError):
+            image_paths[img.partition] = (core.extracted_image_path(img, cache)
+                if img.source == "device"
+                else cache / Path(img.file).name)
+    steps += core.build_plan(manifest, base_dir, options,
+                             adb=adb, fastboot=fastboot, serial=serial,
+                             image_paths=image_paths)
+    steps += core.app_install_steps(apps, selected_apps, base_dir / "apps",
+                                    adb=adb, serial=serial,
+                                    include_boot_wait=False,
+                                    include_fetch=False)
+    return steps
+
+
+def cli_plan(args) -> int:
+    manifest_path = Path(args.manifest)
+    manifest, apps = load_all(manifest_path)
+    options = core.InstallOptions(
+        wipe=args.wipe or args.profile == "first", profile=args.profile)
+    selected = core.default_selected_apps(apps)
+    print(f"{manifest.name} {manifest.version} / {manifest.model} "
+          f"/ profile={args.profile}")
+    print(f"任意アプリ(既定): {', '.join(selected) or 'なし'}")
+    print(core.plan_text(full_plan(manifest, apps, manifest_path.parent,
+                                   options, selected)))
+    return 0
+
+
+def cli_selftest(args) -> int:
+    manifest_path = Path(args.manifest)
+    manifest, apps = load_all(manifest_path)
+    assert manifest.model == core.SUPPORTED_MODEL
+    steps = full_plan(manifest, apps, manifest_path.parent,
+                      core.InstallOptions(wipe=True),
+                      core.default_selected_apps(apps))
+    text = core.plan_text(steps)
+    assert "--disable-verity" not in text and "--disable-verification" not in text
+    assert not any("erase para" in " ".join(st.argv) for st in steps if st.argv)
+    for part in ("vbmeta", "vendor", "system"):
+        assert f"flash {part}" in text, part
+    assert core.bcb_is_dirty(b"boot-recovery\x00" + b"\x00" * 100)
+    assert not core.bcb_is_dirty(b"\x00" * 2048)
+    assert core.parse_adb_devices("List of devices attached\nABC\tdevice\n") == [("ABC", "device")]
+    assert core.parse_getvar("(bootloader) product: a05ba", "product") == "a05ba"
+    kinds = [st.kind for st in steps]
+    assert kinds.index("app_prefetch") < kinds.index("enter_fastboot")
+    assert kinds.count("getvar_assert") == 2
+    first_flash = next(i for i, st in enumerate(steps) if st.destructive)
+    assert all(kinds.index(k) < first_flash
+               for k in ("app_prefetch", "enter_fastboot", "getvar_assert"))
+    events = []
+    ok = core.execute_plan(steps, dry_run=True,
+                           on_event=lambda e: events.append(e.message))
+    assert ok and any("dry-run" in m for m in events)
+    print("selftest OK")
+    print(text)
+    return 0
+
+
+# --------------------------------------------------------------------- GUI
+def run_gui(args) -> int:
+    try:
+        from PySide6.QtCore import (QObject,
+                            Qt, QThread, QTimer, Signal)
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import (
+            QApplication, QButtonGroup, QCheckBox, QDialog, QGraphicsDropShadowEffect,
+            QGroupBox, QHBoxLayout, QLabel,
+            QFileDialog, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+            QPushButton, QRadioButton, QScrollArea, QVBoxLayout, QWidget,
+        )
+    except ImportError:
+        print("PySide6 がありません: pip install PySide6", file=sys.stderr)
+        return 2
+
+    manifest_path = Path(args.manifest)
+    manifest, apps = load_all(manifest_path)
+    base_dir = manifest_path.parent
+
+    class Worker(QObject):
+        event = Signal(object)
+        finished = Signal(bool)
+
+        def __init__(self, steps, context=None):
+            super().__init__()
+            self.steps = steps
+            self.context = context or {}
+            self.cancelled = threading.Event()
+
+        def run(self):
+            ok = core.execute_plan(
+                self.steps, dry_run=False,
+                should_cancel=self.cancelled.is_set,
+                on_event=lambda e: self.event.emit(e),
+                context=self.context,
+            )
+            self.finished.emit(ok)
+
+    class UnlockWizard(QDialog):
+        """Step-by-step unlock assist.
+
+        One action per screen, in plain words.  Steps whose
+        completion can be seen read-only (adb/fastboot appearance,
+        product, unlocked) advance by themselves via polling;
+        steps that cannot (EasyBLU, on-device keys) wait for the
+        できたら次へ button.  An already-unlocked device gets the
+        done screen only: no warnings page, nothing runs.
+        """
+        detected = Signal(object)
+        action_done = Signal(object)
+
+        def __init__(self, parent, info, tools, log):
+            super().__init__(parent)
+            self.setWindowTitle("ブートローダーのアンロック")
+            self.setMinimumSize(560, 460)
+            self.tools = tools or {}
+            self.log = log
+            self.steps = core.build_unlock_wizard(
+                info, self.tools.get("adb", "adb"),
+                self.tools.get("fastboot", "fastboot"))
+            self.index = -1            # -1 = warnings page
+            self._detect_busy = False
+            self._action_busy = False
+            self._action_sent = False
+            self._primary_mode = "ack"
+            self.detected.connect(self._on_detected)
+            self.action_done.connect(self._on_action_done)
+
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(24, 20, 24, 20)
+            layout.setSpacing(8)
+            self.step_label = QLabel("")
+            self.step_label.setStyleSheet(
+                "color:#0369a1;font-weight:bold")
+            layout.addWidget(self.step_label)
+            self.title_label = QLabel("")
+            self.title_label.setWordWrap(True)
+            self.title_label.setStyleSheet(
+                "font-size:22px;font-weight:bold;color:#1d3557")
+            layout.addWidget(self.title_label)
+            self.instruction_label = QLabel("")
+            self.instruction_label.setWordWrap(True)
+            self.instruction_label.setStyleSheet(
+                "font-size:15px;color:#1d3557")
+            layout.addWidget(self.instruction_label)
+            self.ack_check = QCheckBox(
+                "上の内容を理解しました（データが全部消えます）")
+            self.ack_check.toggled.connect(self._refresh_primary)
+            layout.addWidget(self.ack_check)
+            self.status_label = QLabel("")
+            self.status_label.setWordWrap(True)
+            self.status_label.setStyleSheet("color:#0369a1")
+            layout.addWidget(self.status_label)
+            layout.addStretch(1)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            self.back_btn = QPushButton("戻る")
+            self.back_btn.clicked.connect(self._back)
+            row.addWidget(self.back_btn)
+            self.close_btn = QPushButton("やめる")
+            self.close_btn.clicked.connect(self.reject)
+            row.addWidget(self.close_btn)
+            row.addStretch(1)
+            self.primary_btn = QPushButton("")
+            self.primary_btn.setObjectName("primary")
+            self.primary_btn.clicked.connect(self._primary)
+            row.addWidget(self.primary_btn)
+            layout.addLayout(row)
+            self.setStyleSheet(
+                "QDialog{background:#f2f7ff} "
+                "QLabel,QCheckBox{color:#1d3557} "
+                "QRadioButton{padding:4px 6px;border-radius:8px} "
+                "QRadioButton:checked{background:#ffedd5;"
+                "font-weight:bold;color:#9a3412} "
+                "QPushButton{background:#e0f2fe;color:#075985;"
+                "border:1px solid #7dd3fc;border-radius:10px;"
+                "padding:8px 14px} "
+                "QPushButton:hover{background:#bae6fd} "
+                "QPushButton#primary{background:#0284c7;color:#ffffff;"
+                "border:1px solid #0284c7;font-weight:bold;"
+                "padding:10px 22px} "
+                "QPushButton#primary:hover{background:#0369a1} "
+                "QPushButton:disabled{color:#94a3b8;"
+                "border-color:#dbe7f3;background:#f1f5f9}")
+            self.timer = QTimer(self)
+            self.timer.setInterval(1500)
+            self.timer.timeout.connect(self._poll)
+            if core.unlock_gate(info) == "already":
+                # Already unlocked: straight to the done screen.
+                # No warnings page to click through, no polling.
+                self.index = 0
+                self._show_step()
+            else:
+                self._show_warnings()
+
+        # -- pages ---------------------------------------------------
+        def _show_warnings(self):
+            self.index = -1
+            self.step_label.setText("はじめる前に")
+            self.title_label.setText("アンロックの前に確認してください")
+            lines = ["・" + w for w in core.UNLOCK_WARNINGS]
+            self.instruction_label.setText("\n".join(lines))
+            self.ack_check.setVisible(True)
+            self.status_label.setText("")
+            self.back_btn.setEnabled(False)
+            self._primary_mode = "ack"
+            self.primary_btn.setText("理解して始める")
+            self._refresh_primary()
+
+        def _show_step(self):
+            step = self.steps[self.index]
+            self._action_sent = False
+            self.step_label.setText(
+                f"ステップ {self.index + 1} / {len(self.steps)}")
+            self.title_label.setText(step.title)
+            self.instruction_label.setText(step.instruction)
+            self.ack_check.setVisible(False)
+            self.back_btn.setEnabled(
+                self.index > 0 and not self._action_busy)
+            if step.detect == "done":
+                self.status_label.setText("")
+                self._primary_mode = "close"
+                self.primary_btn.setText("閉じる")
+            elif step.detect == "manual":
+                self.status_label.setText(
+                    "終わったら下のボタンを押してください。")
+                self._primary_mode = "manual"
+                self.primary_btn.setText("できたら次へ")
+            elif step.action:
+                self.status_label.setText("自動で確認中…")
+                self._primary_mode = "action"
+                self.primary_btn.setText(step.action_label)
+            else:
+                self.status_label.setText("自動で確認中…")
+                self._primary_mode = "waiting"
+                self.primary_btn.setText("自動で確認中…")
+            self._refresh_primary()
+            if step.detect != "done":
+                self._poll()
+
+        def _refresh_primary(self):
+            if self._primary_mode == "ack":
+                self.primary_btn.setEnabled(self.ack_check.isChecked())
+            elif self._primary_mode == "waiting" or self._action_busy:
+                self.primary_btn.setEnabled(False)
+            else:
+                self.primary_btn.setEnabled(True)
+
+        def _advance(self):
+            if self.index + 1 >= len(self.steps):
+                self.accept()
+                return
+            self.index += 1
+            self._show_step()
+
+        def _back(self):
+            if self._action_busy or self.index <= 0:
+                return
+            self.index -= 1
+            self._show_step()
+
+        def _primary(self):
+            try:
+                self._primary_inner()
+            except Exception as exc:
+                self.status_label.setText(
+                    f"? 失敗しました。もう一度試してください。({exc})")
+                self.log(f"[unlock-wizard] 失敗: {exc!r}")
+
+        def _primary_inner(self):
+            mode = self._primary_mode
+            if mode == "ack":
+                self.timer.start()
+                self.index = 0
+                self._show_step()
+            elif mode == "manual":
+                self._advance()
+            elif mode == "close":
+                self.accept()
+            elif mode in ("action", "retry"):
+                self._run_action()
+
+        # -- detection (read-only polling) ---------------------------
+        def _poll(self):
+            if (self._detect_busy
+                    or self._action_busy or self.index < 0):
+                return
+            self._detect_busy = True
+            adb = self.tools.get("adb", "adb")
+            fastboot = self.tools.get("fastboot", "fastboot")
+
+            def work():
+                info = safe_detect_device(adb, fastboot)
+                self.detected.emit(info)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _on_detected(self, info):
+            self._detect_busy = False
+            if self.index < 0 or self._action_busy:
+                return
+            step = self.steps[self.index]
+            if info.unlocked is True and step.detect != "done":
+                # Turned out to be unlocked already (e.g. it was
+                # unknown in Android): stop here, run nothing.
+                self.log("[unlock-wizard] 解除済みを検出: 作業不要")
+                self.timer.stop()
+                self.index = len(self.steps) - 1
+                self._show_step()
+                return
+            done = core.wizard_step_done(step, info)
+            if done:
+                self.log(f"[unlock-wizard] {step.id}: 完了を検出")
+                self._advance()
+                return
+            if step.detect == "product" and info.mode == "fastboot" \
+                    and info.product not in ("", core.SUPPORTED_PRODUCT):
+                self.status_label.setText(
+                    f"✕ 対象端末ではありません"
+                    f"（product={info.product}）。"
+                    "ケーブルを抜いて中止してください。")
+                return
+            if step.detect != "manual":
+                self.status_label.setText(
+                    f"自動で確認中…（{info.detail or info.mode}）")
+
+        # -- actions (only on the user's button press) ---------------
+        def _run_action(self):
+            step = self.steps[self.index]
+            if not step.action or self._action_busy:
+                return
+            # Last check before anything is sent: if the device is
+            # already unlocked, do not reboot it or send unlock.
+            info = safe_detect_device(self.tools.get("adb", "adb"),
+                                      self.tools.get("fastboot",
+                                                     "fastboot"))
+            if info.unlocked is True:
+                self.log("[unlock-wizard] 解除済みのため実行しません")
+                self.timer.stop()
+                self.index = len(self.steps) - 1
+                self._show_step()
+                return
+            self._action_busy = True
+            self._action_sent = True
+            self.back_btn.setEnabled(False)
+            self._refresh_primary()
+            if step.id == "unlock":
+                self.status_label.setText(
+                    "端末画面に確認が出たら、音量+キーで"
+                    "確定してください…")
+            else:
+                self.status_label.setText("実行中…")
+            self.log(f"[unlock-wizard] {step.id}: "
+                     f"{' '.join(step.action)}")
+            argv = list(step.action)
+            timeout = 300 if step.id == "unlock" else 60
+
+            def work():
+                try:
+                    r = subprocess.run(argv, capture_output=True,
+                                       text=True, timeout=timeout)
+                    out = ((r.stdout or "") + (r.stderr or "")).strip()
+                    self.action_done.emit((r.returncode, out))
+                except Exception as exc:
+                    self.action_done.emit((-1, str(exc)))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _on_action_done(self, result):
+            self._action_busy = False
+            rc, out = result
+            step = self.steps[self.index]
+            if out:
+                self.log(f"[unlock-wizard] {step.id} 結果: {out}")
+            self.back_btn.setEnabled(self.index > 0)
+            if rc != 0:
+                self.status_label.setText(
+                    "✕ うまくいきませんでした。端末画面の表示を"
+                    "確認して、もう一度試してください。"
+                    + (f"（{out.splitlines()[-1]}）" if out else ""))
+                self._primary_mode = "retry"
+                self.primary_btn.setText("もう一度試す")
+                self._refresh_primary()
+                return
+            # Command sent: completion is recognised by polling
+            # (fastboot appearance / unlocked: yes), not assumed.
+            self.status_label.setText("自動で確認中…")
+            self._primary_mode = "waiting"
+            self.primary_btn.setText("自動で確認中…")
+            self._refresh_primary()
+            self._poll()
+
+        def closeEvent(self, event):
+            self.timer.stop()
+            super().closeEvent(event)
+
+    class Window(QMainWindow):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle(f"Mefes Tools {manifest.version}")
+            self.resize(936, 640)
+            self.setMinimumWidth(430 + 48 + 360)
+            self.device = core.DeviceInfo()
+            self.tools = None
+            self.os_name = platform_support.detect_os()
+            self.verified = False
+            self.thread = None
+            self.worker = None
+            self._data_before_first = True
+            self._targets_before_first = (True, True)
+
+            root = QWidget()
+            # Left: main flow. Right: options panel, always shown
+            # next to it (mass: 隣に付けっぱで良い).
+            outer = QHBoxLayout(root)
+            outer.setContentsMargins(16, 14, 16, 14)
+            outer.setSpacing(16)
+            main_panel = QWidget()
+            main_panel.setMinimumWidth(430)
+            layout = QVBoxLayout(main_panel)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(12)
+            outer.addWidget(main_panel, 1)
+            title = QLabel(f"<b><span style='font-size:22px'>Mefes Tools</span></b>"
+                           f" &nbsp;{manifest.version} / {manifest.model} 専用")
+            layout.addWidget(title)
+            # No guidance banner: the next thing to press pulses
+            # gently instead (refresh_summary picks the target).
+            self._pulse_target = None
+            self._pulse_effect = None
+            self._pulse_phase = 0.0
+            self._pulse_timer = QTimer(self)
+            self._pulse_timer.setInterval(40)
+            self._pulse_timer.timeout.connect(self._pulse_tick)
+
+            # Device and file check side by side, to keep the
+            # first screen short.
+            status_row = QVBoxLayout()
+            status_row.setSpacing(8)
+            layout.addLayout(status_row)
+
+            # 1. device
+            box = QGroupBox("1. 端末をつなぐ")
+            v = QVBoxLayout(box)
+            self.device_label = QLabel("USBケーブルで端末をつないでください。")
+            self.device_label.setWordWrap(True)
+            # Two wrapped lines must always fit; a compressed label
+            # overlaps its own lines when the window is short.
+            self.device_label.setMinimumHeight(44)
+            v.addWidget(self.device_label)
+            btn = QPushButton("端末を探す")
+            btn.setObjectName("step")
+            self.detect_btn = btn
+            btn.clicked.connect(self.detect)
+            v.addWidget(btn)
+            status_row.addWidget(box)
+
+            # 2. package
+            box = QGroupBox("2. ファイルを確認する")
+            v = QVBoxLayout(box)
+            self.pkg_label = QLabel("まだ確認していません。")
+            self.pkg_label.setWordWrap(True)
+            self.pkg_label.setMinimumHeight(30)
+            v.addWidget(self.pkg_label)
+            btn = QPushButton("ファイルを確認する")
+            btn.setObjectName("step")
+            self.verify_btn = btn
+            btn.clicked.connect(self.verify)
+            v.addWidget(btn)
+            status_row.addWidget(box)
+
+            # Options stay visible on the right; no toggle.
+            self.options_panel = QWidget()
+            self.options_panel.setMinimumWidth(0)
+            self.options_panel.setMaximumWidth(360)
+            options_layout = QVBoxLayout(self.options_panel)
+            options_layout.setContentsMargins(0, 0, 0, 0)
+            options_layout.setSpacing(12)
+            self.options_scroll = QScrollArea()
+            self.options_scroll.setWidgetResizable(True)
+            self.options_scroll.setWidget(self.options_panel)
+            self.options_scroll.setMinimumWidth(360)
+            self.options_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            self.options_scroll.setMaximumWidth(360)
+            self.options_scroll.setVisible(True)
+            outer.addWidget(self.options_scroll)
+
+            # 3. options
+            box = QGroupBox("オプション")
+            v = QVBoxLayout(box)
+            self.update_radio = QRadioButton(
+                "アップデート（データ保持）")
+            self.first_radio = QRadioButton(
+                "初回インストール（初期化あり）")
+            # Two separate groups: without them Qt makes all four
+            # radios one exclusive set (same parent), so picking
+            # 初回 cleared データを残す and vice versa.
+            self.profile_group = QButtonGroup(self)
+            self.profile_group.addButton(self.update_radio)
+            self.profile_group.addButton(self.first_radio)
+            self.update_radio.setChecked(True)
+            self._profile_chosen_by_user = False
+            for radio in (self.update_radio, self.first_radio):
+                radio.toggled.connect(
+                    lambda checked: checked and self.apply_profile())
+                # clicked only fires for real user clicks, not for
+                # programmatic setChecked during detection.
+                radio.clicked.connect(
+                    lambda _checked=False:
+                    setattr(self, "_profile_chosen_by_user", True))
+            v.addWidget(self.update_radio)
+            v.addWidget(self.first_radio)
+            v.addWidget(QLabel("<b>データ</b>"))
+            self.keep_radio = QRadioButton("データを残す")
+            self.wipe_radio = QRadioButton(
+                "初期化する（全部消えます）")
+            self.data_group = QButtonGroup(self)
+            self.data_group.addButton(self.keep_radio)
+            self.data_group.addButton(self.wipe_radio)
+            self.keep_radio.setChecked(True)
+            for radio in (self.keep_radio, self.wipe_radio):
+                radio.toggled.connect(
+                    lambda checked: checked and self.refresh_summary())
+            v.addWidget(self.keep_radio)
+            v.addWidget(self.wipe_radio)
+            # Write targets normally stay as they are, so they are
+            # folded away until someone asks to change them.
+            self.targets_toggle = QPushButton("書き込むものを変える")
+            self.targets_toggle.setObjectName("quiet")
+            self.targets_toggle.setCheckable(True)
+            self.targets_toggle.toggled.connect(
+                self._set_targets_visible)
+            v.addWidget(self.targets_toggle)
+            self.targets_box = QWidget()
+            targets_layout = QVBoxLayout(self.targets_box)
+            targets_layout.setContentsMargins(0, 0, 0, 0)
+            targets_layout.setSpacing(4)
+            self.targets_box.setVisible(False)
+            v.addWidget(self.targets_box)
+            self.vendor_check = QCheckBox("vendor（端末固有）も書き込む")
+            self.vendor_check.setChecked(True)
+            self.vbmeta_check = QCheckBox("vbmeta（起動確認・純正）も書き込む")
+            self.vbmeta_check.setChecked(True)
+            self.bcb_check = QCheckBox(
+                "再起動の指示を掃除する（BCB・自動）")
+            self.bcb_check.setChecked(True)
+            for w in (self.vendor_check, self.vbmeta_check):
+                targets_layout.addWidget(w)
+                w.toggled.connect(self.refresh_summary)
+            # BCB clearing is always on; there is nothing to choose,
+            # so it is not shown.  The widget only carries the value
+            # into options().
+            self.bcb_check.setVisible(False)
+            self.unlock_btn = QPushButton("ブートローダーをアンロックする…")
+            self.unlock_btn.clicked.connect(self.unlock_flow)
+            v.addWidget(self.unlock_btn)
+            self.root_check = QCheckBox("root化する (Magisk・準備中)")
+            self.root_check.setChecked(False)
+            ready, why = core.root_ready(manifest)
+            self.root_check.setEnabled(ready)
+            self.root_check.setToolTip(core.ROOT_WARNING_JA + " " + why)
+            v.addWidget(self.root_check)
+            self.root_label = QLabel(core.ROOT_WARNING_JA)
+            self.root_label.setWordWrap(True)
+            self.root_label.setVisible(False)
+            self.root_check.toggled.connect(self.root_label.setVisible)
+            v.addWidget(self.root_label)
+            # Status lines only: hidden until there is something
+            # to say, instead of permanent explanations.
+            self.unlock_label = QLabel("")
+            self.unlock_label.setWordWrap(True)
+            self.unlock_label.setVisible(False)
+            v.addWidget(self.unlock_label)
+            self.profile_label = QLabel("")
+            self.profile_label.setWordWrap(True)
+            self.profile_label.setVisible(False)
+            v.addWidget(self.profile_label)
+            options_layout.addWidget(box)
+
+            # 4. optional apps
+            box = QGroupBox("最初から入れるアプリ")
+            v = QVBoxLayout(box)
+            self.app_checks: dict[str, QCheckBox] = {}
+            for app in apps:
+                label = f"{app.name} ({app.size // 1048576}MB)".strip()
+                if app.note:
+                    label += f" — {app.note.split(chr(40))[0].strip()}"
+                check = QCheckBox(label)
+                check.setChecked(app.default_checked)
+                check.toggled.connect(self.refresh_summary)
+                self.app_checks[app.id] = check
+                v.addWidget(check)
+            options_layout.addWidget(box)
+
+            # 5. confirmations
+            box = QGroupBox("3. はじめる前の確認")
+            v = QVBoxLayout(box)
+            self.backup_check = QCheckBox(
+                "大事なデータはバックアップ済み（または消えてもよい）")
+            self.understand_check = QCheckBox(
+                "終わるまでケーブルを抜かない")
+            for w in (self.backup_check, self.understand_check):
+                v.addWidget(w)
+            self.backup_check.toggled.connect(self.refresh_summary)
+            self.understand_check.toggled.connect(self.refresh_summary)
+            layout.addWidget(box)
+
+            self.choice_label = QLabel("")
+            self.choice_label.setWordWrap(True)
+            self.choice_label.setStyleSheet(
+                "background:#fff7ed;border:1px solid #fdba74;"
+                "border-radius:10px;padding:8px 10px;"
+                "color:#9a3412;font-weight:bold")
+            layout.addWidget(self.choice_label)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            self.plan_btn = QPushButton("実行内容を見る")
+            self.plan_btn.setObjectName("plan")
+            self.plan_btn.clicked.connect(self.show_plan)
+            self.install_btn = QPushButton("インストールする")
+            self.install_btn.setObjectName("primary")
+            self.install_btn.clicked.connect(self.install)
+            self.cancel_btn = QPushButton("中止")
+            self.cancel_btn.setEnabled(False)
+            self.cancel_btn.clicked.connect(self.cancel)
+            self.retry_apps_btn = QPushButton("アプリ再試行")
+            self.retry_apps_btn.setEnabled(False)
+            self.retry_apps_btn.clicked.connect(self.retry_apps)
+            self.export_log_btn = QPushButton("ログを保存")
+            self.export_log_btn.clicked.connect(self.export_log)
+            row.addWidget(self.plan_btn, 1)
+            row.addWidget(self.install_btn, 1)
+            layout.addLayout(row)
+            row2 = QHBoxLayout()
+            row2.setSpacing(8)
+            # 中止/再試行 only exist while relevant; an always-visible
+            # disabled button just raises questions.
+            self.cancel_btn.setVisible(False)
+            self.retry_apps_btn.setVisible(False)
+            self.export_log_btn.setObjectName("quiet")
+            row2.addWidget(self.cancel_btn)
+            row2.addWidget(self.retry_apps_btn)
+            row2.addStretch(1)
+            row2.addWidget(self.export_log_btn)
+            layout.addLayout(row2)
+
+            self.do_not_touch_label = QLabel(DO_NOT_TOUCH_TEXT)
+            self.do_not_touch_label.setWordWrap(True)
+            self.do_not_touch_label.setStyleSheet(
+                "background:#fff7ed;border:2px solid #f97316;"
+                "border-radius:10px;padding:9px 12px;"
+                "color:#9a3412;font-weight:bold;font-size:15px")
+            self.do_not_touch_label.setVisible(False)
+            layout.addWidget(self.do_not_touch_label)
+            self.progress = QProgressBar()
+            self.progress.setFormat("%p%")
+            self.progress.setMaximumHeight(20)
+            self.progress.setVisible(False)
+            layout.addWidget(self.progress)
+            self.log_toggle = QPushButton("実行ログ")
+            self.log_toggle.setObjectName("quiet")
+            self.log_toggle.setCheckable(True)
+            self.log_toggle.toggled.connect(self.set_log_visible)
+            layout.addWidget(self.log_toggle)
+            self.log = QPlainTextEdit()
+            self.log.setReadOnly(True)
+            self.log.setMaximumHeight(180)
+            self.log.setVisible(False)
+            layout.addWidget(self.log)
+            self.setCentralWidget(root)
+            self.failed_app_ids: list[str] = []
+            self.refresh_summary()
+            incomplete = core.incomplete_journal(base_dir)
+            if incomplete:
+                self.append_log("[journal] " + core.resume_advice(incomplete))
+                self.append_log("[journal] " + core.restore_guidance())
+            self.setStyleSheet(
+                "QMainWindow{background:#f2f7ff} "
+                "QLabel,QCheckBox,QRadioButton,QGroupBox{color:#1d3557} "
+                "QGroupBox{background:#ffffff;border:1px solid #cfe3f7;"
+                "border-radius:12px;margin-top:12px;padding:10px 10px 6px} "
+                "QGroupBox::title{subcontrol-origin:margin;left:12px;"
+                "color:#0369a1;font-weight:bold} "
+                "QPushButton{background:#e0f2fe;color:#075985;"
+                "border:1px solid #7dd3fc;border-radius:10px;"
+                "padding:7px 12px} "
+                "QPushButton:hover{background:#bae6fd} "
+                "QPushButton:checked{background:#bae6fd} "
+                "QPushButton#primary{background:#0284c7;color:#ffffff;"
+                "border:1px solid #0284c7;font-weight:bold;padding:10px 22px} "
+                "QPushButton#primary:hover{background:#0369a1} "
+                "QPushButton#plan{background:#ffffff;color:#0369a1;"
+                "border:2px solid #0284c7;font-weight:bold;"
+                "padding:10px 12px} "
+                "QPushButton#plan:hover{background:#e0f2fe} "
+                "QPushButton#step{font-weight:bold;padding:9px 12px} "
+                "QPushButton#quiet{background:transparent;color:#64748b;"
+                "border:1px solid #dbe7f3;padding:5px 10px;font-size:12px} "
+                "QPushButton#quiet:hover{background:#e0f2fe;color:#075985} "
+                "QWidget{font-size:13px} "
+                "QPushButton:disabled{color:#94a3b8;border-color:#dbe7f3;"
+                "background:#f1f5f9} "
+                "QPushButton#primary:disabled{background:#cbd5e1;"
+                "border-color:#cbd5e1;color:#64748b} "
+                "QPlainTextEdit{background:#ffffff;color:#334155;"
+                "border:1px solid #cfe3f7;border-radius:10px;"
+                "font-family:monospace} "
+                "QProgressBar{background:#e2e8f0;border:none;"
+                "border-radius:7px;text-align:center;color:#075985} "
+                "QProgressBar::chunk{background:#38bdf8;border-radius:7px} "
+                "QScrollArea{border:none;background:transparent}")
+
+        # -- actions ------------------------------------------------------
+        PANEL_W = 360
+        BASE_W = 560
+
+        def _panel_target(self):
+            # Fit inside the screen: shrink the panel (it scrolls)
+            # rather than letting it clip off the window edge.
+            screen = self.screen()
+            avail = screen.availableGeometry().width() if screen else 1280
+            return max(300, min(self.PANEL_W, avail - 430 - 48))
+
+        def _fit_window(self):
+            width = self.BASE_W + self._panel_target() + 16
+            height = 640
+            if self.log.isVisible():
+                height += 190
+            self.setMinimumWidth(430 + 48 + self._panel_target())
+            self.resize(width, min(height, 920))
+
+        def _show_running(self, steps):
+            self._stop_pulse()
+            self.log_toggle.setChecked(True)
+            self.do_not_touch_label.setVisible(True)
+            self.progress.setRange(0, len(steps))
+            self.progress.setValue(0)
+            self.progress.setVisible(True)
+
+        def run_steps(self, steps):
+            self._show_running(steps)
+            self.install_btn.setEnabled(False)
+            self.cancel_btn.setVisible(True)
+            self.cancel_btn.setEnabled(True)
+            context = {"adb": (self.tools or {}).get("adb", "adb"),
+                       "fastboot": (self.tools or {}).get("fastboot", "fastboot"),
+                       "serial": self.device.serial,
+                       "apps_by_id": {a.id: a for a in apps},
+                       "apk_dir": base_dir / "apps",
+                       "log_path": core.log_path(base_dir)}
+            self.worker = Worker(steps, context)
+            self.thread = QThread()
+            self.worker.moveToThread(self.thread)
+            self.thread.started.connect(self.worker.run)
+            self.worker.event.connect(self.on_event)
+            self.worker.finished.connect(self.on_finished)
+            self.thread.start()
+
+        def _set_unlock_label(self, text):
+            self.unlock_label.setText(text)
+            self.unlock_label.setVisible(bool(text))
+
+        def _set_targets_visible(self, visible):
+            self.targets_box.setVisible(visible)
+            self.targets_toggle.setText(
+                "書き込むものを閉じる" if visible
+                else "書き込むものを変える")
+
+        def unlock_flow(self):
+            """Guided bootloader unlock."""
+            try:
+                self._unlock_flow()
+            except Exception as exc:
+                self._set_unlock_label(
+                    f"? アンロック確認に失敗しました。({exc})")
+                self.append_log(f"[unlock] 失敗: {exc!r}")
+
+        def _unlock_flow(self):
+            """Open the step-by-step unlock assist wizard.
+
+            The device is re-detected first, every time: if it is
+            already unlocked, this stops here and the wizard (and
+            any reboot or unlock command) never starts.
+            """
+            self.detect()
+            if core.unlock_gate(self.device) == "already":
+                self._set_unlock_label(
+                    "✓ ブートローダーは解除済みです。作業は不要です。")
+                self.append_log("[unlock] 解除済みのため開始しません")
+                return
+            if not self.ensure_tools(fetch=True):
+                return
+            wizard = UnlockWizard(self, self.device, self.tools,
+                                  self.append_log)
+            wizard.exec()
+            self.detect()
+            if core.unlock_status(self.device) == "already":
+                self._set_unlock_label(
+                    "✓ ブートローダーは解除済みです。")
+
+        def set_log_visible(self, visible):
+            self.log.setVisible(visible)
+            self.log_toggle.setText(
+                "実行ログを閉じる" if visible else "実行ログ")
+            if visible:
+                self._scroll_log_to_bottom()
+            self._fit_window()
+
+        def _scroll_log_to_bottom(self):
+            bar = self.log.verticalScrollBar()
+            bar.setValue(bar.maximum())
+
+        def append_log(self, text, raw=False):
+            lines = (str(text).splitlines() if raw
+                     else display_log_lines(text))
+            for line in lines:
+                if line.strip():
+                    self.log.appendPlainText(line)
+            if lines:
+                # The log flows by itself; newest line stays visible.
+                self._scroll_log_to_bottom()
+
+        def ensure_tools(self, fetch=True):
+            """Prepare adb/fastboot before detection/install.
+
+            fetch=True downloads pinned official platform-tools on
+            first run; failure shows the reason and stops.  The plan
+            preview passes fetch=False and never downloads.
+            """
+            try:
+                self.tools = resolve_tools(
+                    base_dir, fetch=fetch, log=self.append_log,
+                    os_name=self.os_name)
+            except Exception as exc:
+                self.device_label.setText(str(exc))
+                self.append_log(f"[tools] {exc}")
+                QMessageBox.warning(self, "adb/fastbootの準備", str(exc))
+                return False
+            return True
+
+        def offer_driver_setup(self):
+            """Device not seen: guide driver/permission setup once.
+
+            Returns True when setup ran synchronously (Linux udev)
+            and detection should be retried immediately.
+            """
+            if self.os_name == "windows":
+                try:
+                    devices = windows_drivers.enum_connected_devices()
+                except Exception as exc:
+                    self.append_log(f"[drivers] デバイス列挙失敗: {exc}")
+                    return False
+                targets = [d for d in devices
+                           if d.is_target and d.needs_driver]
+                if not targets:
+                    self.append_log(
+                        "[drivers] ドライバ不足の対象デバイスは"
+                        "見つかりませんでした。ケーブルと端末の"
+                        "モード (Android/fastboot) を確認してください。")
+                    return False
+                names = ", ".join(
+                    f"{d.vid_pid[0]}:{d.vid_pid[1]}" for d in targets)
+                offer_windows_drivers(
+                    confirm=lambda: QMessageBox.question(
+                        self, "USBドライバの導入",
+                        f"ドライバが当たっていない端末 ({names}) が"
+                        "あります。公式ドライバを取得して、"
+                        "管理者権限 (UAC) で導入しますか？"
+                        ) == QMessageBox.StandardButton.Yes,
+                    log=self.append_log)
+                return False
+            if self.os_name == "linux":
+                return offer_linux_udev(
+                    confirm=lambda: QMessageBox.question(
+                        self, "USB権限の設定",
+                        "端末へのアクセス権限 (udevルール) が"
+                        "入っていません。一度だけ管理者権限で"
+                        "udevルールを入れますか？"
+                        ) == QMessageBox.StandardButton.Yes,
+                    log=self.append_log)
+            return False
+
+        def detect(self, _retry=True):
+            try:
+                self._detect(_retry)
+            except Exception as exc:
+                # A Qt slot must never let an exception escape:
+                # PySide aborts the whole app.  Show it plainly.
+                self.device = core.DeviceInfo(
+                    mode="none",
+                    detail=("端末を確認できませんでした。"
+                            "USBケーブルを確認して、もう一度"
+                            f"押してください。({exc})"))
+                self.device_label.setText(self.device.detail)
+                self.append_log(f"[device] 検出失敗: {exc!r}")
+                self.refresh_summary()
+
+        def _detect(self, _retry=True):
+            if not self.ensure_tools(fetch=True):
+                return
+            self.device = safe_detect_device(self.tools["adb"],
+                                             self.tools["fastboot"])
+            d = self.device
+            if d.mode in ("adb", "fastboot", "recovery"):
+                unlocked = {True: "解除済み", False: "未解除"}.get(
+                    d.unlocked, "不明")
+                # No serial here: it made the line wrap and overlap.
+                self.device_label.setText(
+                    f"{d.support_reason}\n"
+                    f"{d.detail} / ブートローダー: {unlocked}")
+            else:
+                self.device_label.setText(d.detail)
+            self.append_log(f"[device] {self.device_label.text()}")
+            if d.mode == "none" and _retry and self.offer_driver_setup():
+                self.detect(_retry=False)
+                return
+            rec = core.recommend_profile(self.device)
+            if self._profile_chosen_by_user:
+                chosen = ("初回インストール（初期化あり）"
+                          if self.first_radio.isChecked()
+                          else "アップデート（データ保持）")
+                self.profile_label.setText(
+                    f"選んだ「{chosen}」のまま進めます。")
+                self.profile_label.setVisible(True)
+            elif rec == "update":
+                self.update_radio.setChecked(True)
+                self.profile_label.setText(
+                    "Mefesの端末なので「アップデート」を選んでいます。")
+                self.profile_label.setVisible(True)
+            elif rec == "first":
+                self.first_radio.setChecked(True)
+                self.profile_label.setText(
+                    "Mefesではない端末なので「初回インストール」を"
+                    "選んでいます。")
+                self.profile_label.setVisible(True)
+            self.apply_profile()
+            self.refresh_summary()
+
+        def verify(self):
+            self.progress.setRange(0, 0)
+            cache = core.default_rom_cache_dir(manifest)
+            paths, problems = {}, []
+            for img in manifest.images:
+                try:
+                    paths[img.partition] = core.resolve_image(
+                        manifest, img, base_dir, cache, fetch=True)
+                except (FileNotFoundError, ValueError) as exc:
+                    problems.append(str(exc))
+                    self.append_log(f"[verify] {exc}")
+            results = core.verify_package(manifest, base_dir, paths=paths)
+            if problems:
+                results = [r for r in results
+                           if r.partition in paths]
+            self.progress.setRange(0, 100)
+            self.verified = (len(results) == len(manifest.images)
+                             and all(r.ok for r in results))
+            for r in results:
+                self.append_log(f"[verify] {r.partition}: {r.detail} ({r.path.name})")
+            self.pkg_label.setText(
+                "✓ ファイルを確認しました" if self.verified
+                else "✕ まだ揃っていません。systemは自動で取得します。"
+                     "vendor/vbmetaは配布していないため、端末から"
+                     "取り出すか同梱ファイルが必要です。詳しくは実行ログへ。")
+            self.refresh_summary()
+
+        def refresh_summary(self):
+            if hasattr(self, "choice_label"):
+                if self.first_radio.isChecked():
+                    self.choice_label.setText(
+                        "いまの選択：初回インストール（初期化あり・"
+                        "データは全部消えます）")
+                elif self.wipe_radio.isChecked():
+                    self.choice_label.setText(
+                        "いまの選択：アップデート（初期化あり・"
+                        "データは全部消えます）")
+                else:
+                    self.choice_label.setText(
+                        "いまの選択：アップデート（データ保持）")
+            checks_ok = (self.backup_check.isChecked()
+                         and self.understand_check.isChecked())
+            running = self.thread is not None and self.thread.isRunning()
+            self.install_btn.setEnabled(
+                not running and self.device.model_ok and self.verified
+                and checks_ok)
+            # The next press pulses; no banner sentence.  While an
+            # install runs, nothing pulses.
+            if running:
+                target = None
+            elif not self.device.model_ok:
+                target = self.detect_btn
+            elif not self.verified:
+                target = self.verify_btn
+            elif not self.backup_check.isChecked():
+                target = self.backup_check
+            elif not self.understand_check.isChecked():
+                target = self.understand_check
+            else:
+                target = self.install_btn
+            self._set_pulse(target)
+
+        # -- next-press pulse ----------------------------------------
+        def _set_pulse(self, target):
+            if target is self._pulse_target:
+                return
+            self._stop_pulse()
+            if target is None:
+                return
+            effect = QGraphicsDropShadowEffect(target)
+            effect.setOffset(0, 0)
+            effect.setBlurRadius(6)
+            effect.setColor(QColor(255, 150, 30, 110))
+            target.setGraphicsEffect(effect)
+            self._pulse_target = target
+            self._pulse_effect = effect
+            self._pulse_phase = 0.0
+            self._pulse_timer.start()
+
+        def _stop_pulse(self):
+            self._pulse_timer.stop()
+            if self._pulse_target is not None:
+                self._pulse_target.setGraphicsEffect(None)
+            self._pulse_target = None
+            self._pulse_effect = None
+
+        def _pulse_tick(self):
+            if self._pulse_effect is None:
+                self._pulse_timer.stop()
+                return
+            # Slow, soft glow (about 1.6s per breath) in bright
+            # orange, a colour no button normally uses, so the
+            # next press reads by colour; nothing flashing.
+            self._pulse_phase += 0.04 * 2 * math.pi / 1.6
+            k = 0.5 + 0.5 * math.sin(self._pulse_phase)
+            self._pulse_effect.setBlurRadius(6 + 18 * k)
+            self._pulse_effect.setColor(
+                QColor(255, 140, 0, int(110 + 140 * k)))
+
+        def apply_profile(self):
+            # 初回/アップデート選択自体は常時有効。自動判定は
+            # 初期選択を決めるだけで、選択肢を塞がない。
+            self.first_radio.setEnabled(True)
+            self.update_radio.setEnabled(True)
+            first = self.first_radio.isChecked()
+            if first:
+                # Remember what update had chosen, so coming back
+                # restores it instead of leaving 初期化 selected
+                # under an アップデート（データ保持） label.
+                if self.keep_radio.isEnabled():
+                    self._data_before_first = self.keep_radio.isChecked()
+                    self._targets_before_first = (
+                        self.vendor_check.isChecked(),
+                        self.vbmeta_check.isChecked())
+                self.wipe_radio.setChecked(True)
+                for check in (self.vendor_check, self.vbmeta_check,
+                              self.bcb_check):
+                    check.setChecked(True)
+                    check.setEnabled(False)
+                self.keep_radio.setEnabled(False)
+            else:
+                vendor, vbmeta = self._targets_before_first
+                self.vendor_check.setChecked(vendor)
+                self.vbmeta_check.setChecked(vbmeta)
+                for check in (self.vendor_check, self.vbmeta_check):
+                    check.setEnabled(True)
+                # BCB check stays locked ON in both profiles.
+                self.bcb_check.setChecked(True)
+                self.bcb_check.setEnabled(False)
+                self.keep_radio.setEnabled(True)
+                if self._data_before_first:
+                    self.keep_radio.setChecked(True)
+                else:
+                    self.wipe_radio.setChecked(True)
+            self.refresh_summary()
+
+        def options(self):
+            first = self.first_radio.isChecked()
+            return core.InstallOptions(
+                wipe=first or self.wipe_radio.isChecked(),
+                flash_vendor=self.vendor_check.isChecked(),
+                flash_vbmeta=self.vbmeta_check.isChecked(),
+                clear_bcb=self.bcb_check.isChecked(),
+                profile="first" if self.first_radio.isChecked() else "update",
+                root_magisk=(getattr(self, "root_check", None) is not None
+                             and self.root_check.isChecked()),
+            )
+
+        def selected_apps(self):
+            return [i for i, c in self.app_checks.items() if c.isChecked()]
+
+        def steps(self):
+            return full_plan(manifest, apps, base_dir, self.options(),
+                             self.selected_apps(),
+                             serial=self.device.serial, tools=self.tools)
+
+        def show_plan(self):
+            self.log_toggle.setChecked(True)
+            if not self.tools:
+                # Display only: never download for a plan preview.
+                self.ensure_tools(fetch=False)
+            self.append_log("---- 実行内容 ----", raw=True)
+            self.append_log(core.plan_text(self.steps()), raw=True)
+
+        def install(self):
+            self.log_toggle.setChecked(True)
+            if not self.ensure_tools(fetch=True):
+                return
+            problems = []
+            if not self.verified:
+                problems.append("SHA-256照合が済んでいません")
+            # Re-detect immediately before the real run: the stored
+            # device may be stale or swapped.
+            previous_serial = self.device.serial
+            self.device = safe_detect_device(self.tools["adb"],
+                                             self.tools["fastboot"])
+            d = self.device
+            self.append_log(
+                f"[device] 実行直前に再確認: mode={d.mode} "
+                f"serial={d.serial} model={d.model or '-'} "
+                f"product={d.product or '-'} unlocked={d.unlocked}")
+            if previous_serial and d.serial != previous_serial:
+                problems.append(
+                    f"端末が入れ替わっています (確認時: {previous_serial} "
+                    f"/ 現在: {d.serial or '不明'})")
+            if d.mode not in ("adb", "fastboot", "recovery"):
+                problems.append(f"端末が接続されていません: {d.detail}")
+            elif not d.model_ok:
+                problems.append(
+                    f"対象機種({core.SUPPORTED_MODEL})と確認できません")
+            elif d.mode == "fastboot":
+                problems += core.validate_device_for_flash(
+                    d, previous_serial)
+            # adb/recovery: unlocked is asserted by the plan's
+            # getvar gate after automatic fastboot entry.
+            problems += core.validate_install_choice(d, self.options())
+            if not self.backup_check.isChecked():
+                problems.append("バックアップ確認にチェックがありません")
+            if not self.understand_check.isChecked():
+                problems.append("最終確認にチェックがありません")
+            if problems:
+                QMessageBox.warning(self, "まだ実行できません",
+                                    "\n".join("・" + p for p in problems))
+                return
+            wipe_note = ("初回インストールです。userdataを初期化します。"
+                         if self.first_radio.isChecked() else
+                         "アップデートです。userdataを初期化します。"
+                         if self.wipe_radio.isChecked()
+                         else "アップデートです。データは残します。")
+            answer = QMessageBox.question(
+                self, "本当に書き込みますか",
+                f"{wipe_note}\n任意アプリ: "
+                f"{', '.join(self.selected_apps()) or 'なし'}\n"
+                "アプリは書き込み前に取得・検証します。\n"
+                + DO_NOT_TOUCH_TEXT + "\n続けますか？")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                steps = self.steps()
+            except ValueError as exc:
+                QMessageBox.warning(self, "組み合わせガード", str(exc))
+                return
+            self.show_plan()
+            self._show_running(steps)
+            self.install_btn.setEnabled(False)
+            self.cancel_btn.setVisible(True)
+            self.cancel_btn.setEnabled(True)
+            self.retry_apps_btn.setVisible(False)
+            self.retry_apps_btn.setEnabled(False)
+            context = {"adb": self.tools["adb"],
+                       "fastboot": self.tools["fastboot"],
+                       "serial": self.device.serial,
+                       "apps_by_id": {a.id: a for a in apps},
+                       "apk_dir": base_dir / "apps",
+                       "manifest": manifest, "base_dir": base_dir,
+                       "rom_cache_dir": core.default_rom_cache_dir(manifest)}
+            core.start_journal(
+                core.journal_path(base_dir), manifest, self.options(),
+                self.selected_apps(), serial=self.device.serial,
+                total_steps=len(steps))
+            context["journal_path"] = core.journal_path(base_dir)
+            context["log_path"] = core.log_path(base_dir)
+            self.worker = Worker(steps, context)
+            self.thread = QThread()
+            self.worker.moveToThread(self.thread)
+            self.thread.started.connect(self.worker.run)
+            self.worker.event.connect(self.on_event)
+            self.worker.finished.connect(self.on_finished)
+            self.thread.start()
+
+        def retry_apps(self):
+            if not self.failed_app_ids:
+                return
+            if not self.ensure_tools(fetch=True):
+                return
+            adb = self.tools["adb"]
+            steps = core.app_prefetch_steps(apps, self.failed_app_ids,
+                                            base_dir / "apps")
+            steps += core.app_install_steps(
+                apps, self.failed_app_ids, base_dir / "apps", adb=adb,
+                serial=self.device.serial, include_boot_wait=True,
+                include_fetch=False)
+            self.append_log("---- アプリだけ再試行 ----", raw=True)
+            self.append_log(core.plan_text(steps), raw=True)
+            self._show_running(steps)
+            self.install_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(True)
+            context = {"adb": adb,
+                       "fastboot": self.tools["fastboot"],
+                       "serial": self.device.serial,
+                       "apps_by_id": {a.id: a for a in apps},
+                       "apk_dir": base_dir / "apps",
+                       "log_path": core.log_path(base_dir)}
+            self.worker = Worker(steps, context)
+            self.thread = QThread()
+            self.worker.moveToThread(self.thread)
+            self.thread.started.connect(self.worker.run)
+            self.worker.event.connect(self.on_event)
+            self.worker.finished.connect(self.on_finished)
+            self.thread.start()
+
+        def export_log(self):
+            path, _ = QFileDialog.getSaveFileName(
+                self, "ログを保存", str(base_dir / core.LOG_NAME),
+                "Log (*.log *.txt)")
+            if not path:
+                return
+            Path(path).write_text(self.log.toPlainText(), encoding="utf-8")
+            self.append_log(f"[log] 保存しました: {path}")
+
+        def on_event(self, event):
+            self.append_log(event.message)
+            if event.kind == "step":
+                self.progress.setValue(event.step_index + 1)
+
+        def on_finished(self, ok):
+            self.do_not_touch_label.setVisible(False)
+            if ok:
+                self.progress.setValue(self.progress.maximum())
+            self.cancel_btn.setVisible(False)
+            self.cancel_btn.setEnabled(False)
+            self.refresh_summary()
+            if self.thread:
+                self.thread.quit()
+                self.thread.wait(3000)
+            partial = []
+            if self.worker:
+                partial = self.worker.context.get("partial_failures") or []
+            if ok and partial:
+                self.failed_app_ids = [
+                    a.id for a in apps
+                    if any(a.name in title for title in partial)]
+                self.retry_apps_btn.setVisible(bool(self.failed_app_ids))
+                self.retry_apps_btn.setEnabled(bool(self.failed_app_ids))
+                QMessageBox.information(
+                    self, "OSは完了、アプリ一部失敗",
+                    "OSのインストールは完了しました。失敗した任意アプリ: "
+                    + ", ".join(partial)
+                    + "\n「アプリだけ再試行」で後から入れ直せます。")
+            elif not ok:
+                QMessageBox.warning(
+                    self, "途中で止まりました",
+                    "インストールが最後まで終わりませんでした。\n"
+                    + core.restore_guidance()
+                    + "\n詳しくは実行ログを見てください。")
+
+        def cancel(self):
+            if self.worker:
+                self.worker.cancelled.set()
+                self.append_log("[cancel] 次のステップの前で中止します")
+
+    # Leave a trace if the GUI dies: faulthandler for native
+    # crashes, excepthook for Python ones.
+    import faulthandler, traceback
+    _crash = open(HERE / "installer-crash.log", "a", buffering=1)
+    faulthandler.enable(_crash)
+    def _hook(exc, val, tb):
+        traceback.print_exception(exc, val, tb, file=_crash)
+        sys.__excepthook__(exc, val, tb)
+    sys.excepthook = _hook
+    app = QApplication(sys.argv)
+    app.setApplicationName("Mefes Tools")
+    window = Window()
+    window.show()
+    if "--smoke" in sys.argv:  # headless check: build UI, grab, quit
+        from PySide6.QtCore import QTimer
+        def _grab(name):
+            app.processEvents()
+            width = 936
+            window.resize(width, window.sizeHint().height())
+            app.processEvents()
+            window.grab().save(str(HERE / name))
+            target = window._pulse_target
+            print("smoke ok", name, window.width(), window.height(),
+                  "pulse:", target.text() if target else None)
+        def _shot():
+            if "--smoke-all" in sys.argv:
+                # Every state, separate files. Device/file states are
+                # simulated labels only; nothing touches a device.
+                assert window._pulse_target is window.detect_btn
+                _grab("installer-smoke-initial.png")
+                window.device = core.DeviceInfo(
+                    mode="adb", serial="S1", product="a05ba",
+                    model="Mefes vanilla", mefes_version="1.5",
+                    detail="Mefes 1.5")
+                # Real detect() wording/length, so the smoke shot
+                # proves the two lines do not overlap.
+                window.device_label.setText(
+                    "✓ 対象端末です（model=Mefes vanilla / "
+                    "product=a05ba / Mefes 1.8）\n"
+                    "Android起動中 / ブートローダー: 解除済み")
+                window.refresh_summary()
+                assert window._pulse_target is window.verify_btn
+                _grab("installer-smoke-device.png")
+                window.verified = True
+                window.pkg_label.setText("✓ ファイルを確認しました")
+                window.refresh_summary()
+                assert window._pulse_target is window.backup_check
+                window.backup_check.setChecked(True)
+                assert window._pulse_target is window.understand_check
+                window.understand_check.setChecked(True)
+                assert window._pulse_target is window.install_btn
+                _grab("installer-smoke-ready.png")
+                window.show_plan()
+                _grab("installer-smoke-plan.png")
+                # Running state: warning + percent + flowing log.
+                window._show_running([object(), object()])
+                assert window.do_not_touch_label.isVisible()
+                assert window.progress.format() == "%p%"
+                for i in range(40):
+                    window.append_log(f"[{i + 1}/40] 進捗")
+                bar = window.log.verticalScrollBar()
+                assert bar.value() == bar.maximum(), "log must auto-scroll"
+                _grab("installer-smoke-running.png")
+                window.do_not_touch_label.setVisible(False)
+                window.progress.setVisible(False)
+                window.log_toggle.setChecked(False)
+                window.verified = False
+                window.pkg_label.setText(
+                    "✕ ファイルが一致しません。ファイルを入れ直して、"
+                    "もう一度確認してください。詳しくは実行ログへ。")
+                window.refresh_summary()
+                assert window._pulse_target is window.verify_btn
+                _grab("installer-smoke-error.png")
+                _shot_options()
+                return
+            name = ("installer-smoke-options.png"
+                    if "--smoke-options" in sys.argv
+                    else "installer-smoke-initial.png")
+            if "--smoke-unlock" in sys.argv:
+                _shot_unlock()
+            _grab(name)
+            app.quit()
+        def _shot_unlock():
+            # Locked device: warnings page only; polling is stubbed
+            # so the smoke run never touches a real device.
+            wiz = UnlockWizard(
+                window,
+                core.DeviceInfo(mode="adb", serial="S1",
+                                product="a05ba", unlocked=False),
+                {}, print)
+            wiz._poll = lambda: None
+            wiz.show()
+            wiz.grab().save(str(HERE / "installer-smoke-unlock.png"))
+            print("smoke unlock ok", wiz.width(), wiz.height(),
+                  wiz.title_label.text())
+            wiz.close()
+            # Already unlocked: done screen straight away, no ack
+            # checkbox, nothing to run.
+            wiz = UnlockWizard(
+                window,
+                core.DeviceInfo(mode="adb", serial="S1",
+                                product="a05ba", unlocked=True),
+                {}, print)
+            wiz.show()
+            assert wiz.index == 0
+            assert [st.id for st in wiz.steps] == ["done"]
+            assert all(st.action is None for st in wiz.steps)
+            assert not wiz.ack_check.isVisible()
+            assert wiz.primary_btn.text() == "閉じる"
+            wiz.grab().save(
+                str(HERE / "installer-smoke-unlock-already.png"))
+            print("smoke unlock-already ok", wiz.title_label.text())
+            wiz.close()
+
+        def _shot_radio():
+            # 初回 and データ are separate groups: switching one
+            # must not clear the other, and coming back to
+            # アップデート restores データを残す.
+            window.first_radio.setChecked(True)
+            app.processEvents()
+            assert window.first_radio.isChecked()
+            assert not window.update_radio.isChecked()
+            assert window.wipe_radio.isChecked()
+            assert not window.keep_radio.isEnabled()
+            window.update_radio.setChecked(True)
+            app.processEvents()
+            assert window.update_radio.isChecked()
+            assert not window.first_radio.isChecked()
+            assert window.keep_radio.isChecked()
+            assert not window.wipe_radio.isChecked()
+            assert window.keep_radio.isEnabled()
+            window.wipe_radio.setChecked(True)
+            app.processEvents()
+            assert window.update_radio.isChecked()
+            assert window.wipe_radio.isChecked()
+            window.keep_radio.setChecked(True)
+            app.processEvents()
+            print("smoke radio ok")
+
+        def _shot_options():
+            _grab("installer-smoke-options.png")
+            _shot_radio()
+            _shot_unlock()
+            app.quit()
+        QTimer.singleShot(900, _shot)
+    return app.exec()
+
+
+def cli_extract_device_images(args) -> int:
+    """vendor/vbmeta are not redistributed; take them from the device."""
+    manifest, _apps = load_all(Path(args.manifest))
+    adb = core.find_tool("adb", HERE) or "adb"
+    info = core.detect_device(adb, core.find_tool("fastboot", HERE))
+    if info.mode not in ("adb", "recovery") or not info.model_ok:
+        print(f"対象端末がadbで見えません: {info.detail}")
+        return 1
+    cache = core.default_rom_cache_dir(manifest)
+    rc = 0
+    for img in manifest.images:
+        if img.source != "device":
+            continue
+        try:
+            path = core.extract_device_image(
+                adb, img, cache, serial=info.serial)
+            digest = core.sha256_file(path)
+            state = ("そのまま使えます" if digest == img.sha256
+                     else "素のイメージです (パッチ適用前)")
+            print(f"{img.partition}: {path} sha256={digest} {state}")
+        except ValueError as exc:
+            print(str(exc))
+            rc = 1
+    return rc
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Mefes Tools")
+    parser.add_argument("--manifest", default=str(HERE / "manifest.json"))
+    parser.add_argument("--plan", action="store_true", help="print plan and exit")
+    parser.add_argument("--wipe", action="store_true", help="with --plan: wipe plan")
+    parser.add_argument("--profile", choices=("update", "first"),
+                        default="update", help="with --plan: install profile")
+    parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--smoke", action="store_true", help="headless GUI check")
+    parser.add_argument("--smoke-unlock", action="store_true", help="with --smoke: unlock wizard screens")
+    parser.add_argument("--smoke-options", action="store_true", help="with --smoke: options panel (always shown)")
+    parser.add_argument("--smoke-all", action="store_true", help="with --smoke: grab every GUI state")
+    parser.add_argument("--install-drivers", action="store_true",
+                        help="Windows: elevated USB driver step")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="with --install-drivers: print plan only")
+    parser.add_argument("--extract-device-images", action="store_true",
+                        help="extract vendor/vbmeta from your own device "
+                             "(adb root required) into the ROM cache")
+    args = parser.parse_args()
+    if args.install_drivers:
+        return cli_install_drivers(args)
+    if args.selftest:
+        return cli_selftest(args)
+    if args.plan:
+        return cli_plan(args)
+    if args.extract_device_images:
+        return cli_extract_device_images(args)
+    return run_gui(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

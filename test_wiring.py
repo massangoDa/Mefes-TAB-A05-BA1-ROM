@@ -1,0 +1,300 @@
+"""Wiring tests: core/GUI <-> drivers connection points.
+
+No device, no network, no admin, no real driver install.  Everything
+that would fetch, elevate, or execute is injected as a mock.
+"""
+import argparse
+import subprocess
+import unittest
+from pathlib import Path
+
+import installer_core as core
+import mefes_installer as gui
+from drivers import linux_udev, platform_support, windows_drivers
+
+HERE = Path(__file__).resolve().parent
+
+
+class BaseDirTest(unittest.TestCase):
+    def test_here_is_installer_base_dir(self):
+        self.assertEqual(gui.HERE, platform_support.installer_base_dir())
+        self.assertTrue((gui.HERE / "manifest.json").is_file())
+
+    def test_frozen_base_dir_is_executable_dir(self):
+        # onedir: manifest sits next to the exe, not in _internal/.
+        import sys
+        self.assertEqual(
+            platform_support.installer_base_dir(frozen=True),
+            Path(sys.executable).resolve().parent)
+
+
+class ResolveToolsTest(unittest.TestCase):
+    def test_dry_run_never_fetches(self):
+        def boom(*a, **k):
+            raise AssertionError("fetch on dry-run")
+        tools = gui.resolve_tools(
+            HERE, fetch=False, os_name="linux", ensure=boom,
+            find=lambda os_name, base, cache: {"adb": None,
+                                               "fastboot": None})
+        self.assertEqual(tools, {"adb": "adb", "fastboot": "fastboot"})
+
+    def test_fetch_failure_raises_with_reason(self):
+        def fail(os_name, base, progress=None):
+            raise OSError("network unreachable")
+        with self.assertRaises(gui.ToolSetupError) as ctx:
+            gui.resolve_tools(HERE, fetch=True, os_name="linux",
+                              ensure=fail)
+        self.assertIn("network unreachable", str(ctx.exception))
+        self.assertIn("ネットワーク", str(ctx.exception))
+
+    def test_fetch_success_returns_str_paths(self):
+        logs = []
+        tools = gui.resolve_tools(
+            HERE, fetch=True, os_name="windows", log=logs.append,
+            ensure=lambda os_name, base, progress=None: {
+                "adb": Path("C:/cache/adb.exe"),
+                "fastboot": Path("C:/cache/fastboot.exe")})
+        self.assertTrue(tools["adb"].endswith("adb.exe"))
+        self.assertTrue(any("[tools]" in m for m in logs))
+
+    def test_unsupported_os_stops(self):
+        with self.assertRaises(gui.ToolSetupError):
+            gui.resolve_tools(HERE, fetch=True, os_name="unsupported")
+
+    def test_full_plan_uses_resolved_tools(self):
+        manifest, apps = gui.load_all(HERE / "manifest.json")
+        steps = gui.full_plan(
+            manifest, apps, HERE, core.InstallOptions(wipe=True),
+            core.default_selected_apps(apps),
+            tools={"adb": "/cache/adb", "fastboot": "/cache/fastboot"})
+        text = core.plan_text(steps)
+        self.assertIn("/cache/fastboot", text)
+        self.assertIn("/cache/adb", text)
+
+
+class WindowsOfferTest(unittest.TestCase):
+    def test_declined_confirm_does_nothing(self):
+        calls = []
+        ok = gui.offer_windows_drivers(
+            confirm=lambda: False, log=calls.append,
+            fetch=lambda cache: calls.append("fetch"),
+            relaunch=lambda argv: calls.append("relaunch"))
+        self.assertFalse(ok)
+        self.assertNotIn("fetch", calls)
+
+    def test_fetch_then_relaunch_elevated(self):
+        order = []
+        ok = gui.offer_windows_drivers(
+            confirm=lambda: True, log=lambda m: None,
+            fetch=lambda cache: order.append("fetch"),
+            relaunch=lambda argv: order.append(tuple(argv)) or True,
+            cache_dir=Path("/tmp/cache"))
+        self.assertTrue(ok)
+        self.assertEqual(order, ["fetch", ("--install-drivers",)])
+
+    def test_uac_declined_shows_manual_fallback(self):
+        logs = []
+        ok = gui.offer_windows_drivers(
+            confirm=lambda: True, log=logs.append,
+            fetch=lambda cache: None, relaunch=lambda argv: False,
+            cache_dir=Path("/tmp/cache"))
+        self.assertFalse(ok)
+        self.assertTrue(any("デバイスマネージャー" in m for m in logs))
+
+
+class LinuxUdevOfferTest(unittest.TestCase):
+    def status(self, ok):
+        return linux_udev.LinuxUsbStatus(
+            rules_installed=ok, rules_current=ok, in_plugdev=ok,
+            plugdev_exists=True, needs_relogin=not ok)
+
+    def test_ok_status_no_offer(self):
+        ok = gui.offer_linux_udev(
+            confirm=lambda: (_ for _ in ()).throw(
+                AssertionError("confirm when ok")),
+            log=lambda m: None, status=self.status(True))
+        self.assertFalse(ok)
+
+    def test_install_offer_runs_and_reports(self):
+        logs = []
+        ok = gui.offer_linux_udev(
+            confirm=lambda: True, log=logs.append,
+            status=self.status(False),
+            install=lambda user: [f"installed for {user}"],
+            username="exampleuser")
+        self.assertTrue(ok)
+        self.assertTrue(any("exampleuser" in m for m in logs))
+
+    def test_declined_offer(self):
+        ok = gui.offer_linux_udev(
+            confirm=lambda: False, log=lambda m: None,
+            status=self.status(False),
+            install=lambda user: (_ for _ in ()).throw(
+                AssertionError("install when declined")))
+        self.assertFalse(ok)
+
+
+class InstallDriversCliTest(unittest.TestCase):
+    def args(self, dry_run=False):
+        return argparse.Namespace(dry_run=dry_run)
+
+    def test_dry_run_prints_plan_installs_nothing(self):
+        out = []
+        rc = gui.cli_install_drivers(
+            self.args(dry_run=True), os_name="linux",
+            runner=lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("runner on dry-run")),
+            out=out.append, cache_dir=Path("/tmp/cache"))
+        self.assertEqual(rc, 0)
+        text = "\n".join(out)
+        self.assertIn("dry-run", text)
+        self.assertIn("pnputil", text)
+        self.assertIn("0E8D:201C", text)
+
+    def test_non_windows_without_dry_run_refused(self):
+        rc = gui.cli_install_drivers(self.args(), os_name="linux",
+                                     out=lambda m: None)
+        self.assertEqual(rc, 2)
+
+    def test_unelevated_relaunches_only_driver_step(self):
+        seen = []
+        rc = gui.cli_install_drivers(
+            self.args(), os_name="windows", is_admin=lambda: False,
+            relaunch=lambda argv: seen.append(argv) or True,
+            out=lambda m: None, cache_dir=Path("/tmp/cache"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [["--install-drivers"]])
+
+    def test_admin_runs_plan_with_force_bind(self):
+        ran = []
+
+        def runner(argv, capture_output=True, text=True):
+            ran.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        binds = []
+        rc = gui.cli_install_drivers(
+            self.args(), os_name="windows", is_admin=lambda: True,
+            fetch=lambda cache: None, runner=runner,
+            force_bind=lambda hid, inf: binds.append((hid, str(inf)))
+            or (True, 0),
+            out=lambda m: None, cache_dir=Path("/tmp/cache"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(ran), 3)  # pnputil x2 + rescan
+        self.assertEqual(binds[0][0], r"USB\VID_0E8D&PID_201C")
+        self.assertTrue(binds[0][1].endswith("android_winusb.inf"))
+
+    def test_force_bind_failure_shows_manual_fallback(self):
+        out = []
+        rc = gui.cli_install_drivers(
+            self.args(), os_name="windows", is_admin=lambda: True,
+            fetch=lambda cache: None,
+            runner=lambda argv, capture_output=True, text=True:
+                subprocess.CompletedProcess(argv, 0, "", ""),
+            force_bind=lambda hid, inf: (False, 0xE000020B),
+            out=out.append, cache_dir=Path("/tmp/cache"))
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("デバイスマネージャー" in m for m in out))
+
+
+class SafeDetectTest(unittest.TestCase):
+    def test_detect_exception_becomes_plain_message(self):
+        def boom(adb, fastboot):
+            raise RuntimeError("adb server exploded")
+        info = gui.safe_detect_device("adb", "fastboot", detect=boom)
+        self.assertEqual(info.mode, "none")
+        self.assertIn("確認できませんでした", info.detail)
+        self.assertIn("adb server exploded", info.detail)
+
+    def test_core_detect_runner_failure_is_not_found(self):
+        def boom(cmd):
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+        info = core.detect_device("adb", "fastboot", runner=boom)
+        self.assertEqual(info.mode, "none")
+
+    def test_core_detect_none_output_is_not_found(self):
+        info = core.detect_device(
+            "adb", "fastboot",
+            runner=lambda cmd: subprocess.CompletedProcess(cmd, 0, None, None))
+        self.assertEqual(info.mode, "none")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class GuiWordingTest(unittest.TestCase):
+    """The GUI has no お試しモード and no 次にやること banner."""
+
+    def test_no_dry_run_ui_or_stale_wording(self):
+        src = (HERE / "mefes_installer.py").read_text(encoding="utf-8")
+        for stale in ("お試しモード", "お試し実行", "次にやること",
+                      "ふだんは触らなくてOK", "ふだんはこのまま",
+                      "dryrun_check"):
+            self.assertNotIn(stale, src)
+        # Safety confirmations stay.
+        self.assertIn("大事なデータはバックアップ済み", src)
+        self.assertIn("本当に書き込みますか", src)
+
+    def test_next_press_pulses_instead_of_banner(self):
+        src = (HERE / "mefes_installer.py").read_text(encoding="utf-8")
+        # No guidance banner sentences; the target widget glows.
+        for stale in ("next_label", "まず「端末を探す」を押して",
+                      "次に「ファイルを確認する」を押して",
+                      "あとは確認の2つにチェック"):
+            self.assertNotIn(stale, src)
+        self.assertIn("QGraphicsDropShadowEffect", src)
+        self.assertIn("target = self.detect_btn", src)
+        self.assertIn("target = self.verify_btn", src)
+        self.assertIn("target = self.install_btn", src)
+        # Glow colour differs from the blue buttons (orange).
+        self.assertIn("QColor(255, 140, 0", src)
+
+    def test_radios_are_two_groups(self):
+        src = (HERE / "mefes_installer.py").read_text(encoding="utf-8")
+        self.assertIn("self.profile_group = QButtonGroup(self)", src)
+        self.assertIn("self.data_group = QButtonGroup(self)", src)
+
+
+class LogFlowTest(unittest.TestCase):
+    """Do-not-touch warning, auto-flowing trimmed GUI log."""
+
+    def test_warning_text(self):
+        self.assertEqual(
+            gui.DO_NOT_TOUCH_TEXT,
+            "100%になるまで、チャレンジタッチには触らないでください。")
+        src = (HERE / "mefes_installer.py").read_text(encoding="utf-8")
+        self.assertIn("self.do_not_touch_label", src)
+        self.assertIn('self.progress.setFormat("%p%")', src)
+
+    def test_display_log_drops_redundant_lines(self):
+        text = "\n".join([
+            "[3/18] systemを書き込む",
+            "  $ fastboot flash system system.img",
+            "Sending 'system' (1048576 KB) OKAY [ 1.0s]",
+            "Writing 'system' OKAY [ 2.0s]",
+            "Finished. Total time: 3.0s",
+            "  起動待ち中… 30秒 (初回起動は数分かかります)",
+            "[device] ✓ 対象端末です",
+            "[verify] system: SHA-256 一致 (system.img)",
+            "  Findroid: /cache/Findroid.apk (SHA-256照合済み)",
+            "  起動完了を確認しました",
+            "完了しました",
+        ])
+        self.assertEqual(gui.display_log_lines(text), [
+            "[3/18] systemを書き込む",
+            "  起動完了を確認しました",
+            "完了しました",
+        ])
+
+    def test_display_log_keeps_failures(self):
+        text = ("[device] 検出失敗: boom\n"
+                "  Findroid の取得に失敗: network\n"
+                "ステップ12で失敗しました")
+        self.assertEqual(len(gui.display_log_lines(text)), 3)
+
+    def test_log_auto_scrolls(self):
+        src = (HERE / "mefes_installer.py").read_text(encoding="utf-8")
+        self.assertIn("def _scroll_log_to_bottom(self):", src)
+        self.assertIn("bar.setValue(bar.maximum())", src)
+        self.assertIn("self._scroll_log_to_bottom()", src)

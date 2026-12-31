@@ -1,0 +1,16 @@
+__pycache__/
+build/
+dist/
+*.spec
+apps/*.part
+images/
+apps/
+*.img
+*.apk
+installer-smoke*.png
+installer-crash.log
+backup-wizard/
+.venv-build/
+.pytest_cache/
+mefes-install-journal.json
+mefes-install.log

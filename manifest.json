@@ -1,0 +1,112 @@
+{
+ "apps": [
+  {
+   "default_checked": true,
+   "file": "Firefox-162.0.2-arm64-v8a.apk",
+   "id": "firefox",
+   "name": "Firefox",
+   "note": "ブラウザ (Mozilla公式、広告ブロックはuBlock Origin追加可)",
+   "package": "org.mozilla.firefox",
+   "sha256": "1443acb8c0fdb4eb47252d44baf71a9b3fb17506f58bbb731a1d748f60aad13d",
+   "size": 139301019,
+   "url": "https://archive.mozilla.org/pub/fenix/releases/162.0.2/android/fenix-162.0.2-android-arm64-v8a/fenix-162.0.2.multi.android-arm64-v8a.apk",
+   "version": "162.0.2"
+  },
+  {
+   "default_checked": true,
+   "file": "Lawnchair-15.0.0-Beta3.apk",
+   "id": "lawnchair",
+   "name": "Lawnchair",
+   "note": "ホームアプリ (下からスワイプでアプリ一覧)",
+   "package": "app.lawnchair",
+   "set_home": true,
+   "sha256": "d4200d0985169fd79ba1bd225d653f2a2fe7b50aa07cb0d05ca64c7623f86059",
+   "size": 17314003,
+   "url": "https://github.com/LawnchairLauncher/lawnchair/releases/download/v15.0.0-beta3.0/Lawnchair.15.0.0.Beta.3.0.apk",
+   "version": "15 Beta 3"
+  },
+  {
+   "default_checked": true,
+   "file": "MaterialFiles-1.7.5-fdroid.apk",
+   "id": "materialfiles",
+   "name": "Material Files",
+   "note": "ファイルマネージャ (GMS不要、SMB/SFTP対応)",
+   "package": "me.zhanghai.android.files",
+   "sha256": "2fe900bf43d725b655008d438f5ca46d0da0f301e3784403b5b96c3fc2df6e8a",
+   "size": 10944578,
+   "url": "https://github.com/zhanghai/MaterialFiles/releases/download/v1.7.5/app-release-fdroid.apk",
+   "version": "1.7.5"
+  },
+  {
+   "default_checked": true,
+   "file": "FossifyClock-1.6.0.apk",
+   "id": "fossifyclock",
+   "name": "Fossify Clock",
+   "note": "時計 (アラーム/タイマー、GMS不要)",
+   "package": "org.fossify.clock",
+   "sha256": "43cf9f0ec45f1f1ff2df47286622e5b8f3acedaeb07b7f7641b5243dbedca079",
+   "size": 9110265,
+   "url": "https://github.com/FossifyOrg/Clock/releases/download/1.6.0/clock-10-foss-release.apk",
+   "version": "1.6.0"
+  },
+  {
+   "default_checked": true,
+   "file": "FossifyGallery-1.14.3-arm64.apk",
+   "id": "fossifygallery",
+   "name": "Fossify Gallery",
+   "note": "ギャラリー (スクショ確認、GMS不要)",
+   "package": "org.fossify.gallery",
+   "sha256": "9fd3e3ba6843825728872cc9e7ca236450fb207c69fe7423b7aeb83dca42da67",
+   "size": 17488062,
+   "url": "https://github.com/FossifyOrg/Gallery/releases/download/1.14.3/gallery-52-foss-arm64-v8a-release.apk",
+   "version": "1.14.3"
+  }
+ ],
+ "images": [
+  {
+   "accepted_extract_sha256": [
+    "575c93b64a8df94e952b28b493802edf6e9dc6064205151d39bf2fbe1ef9544f"
+   ],
+   "file": "images/vbmeta.img",
+   "partition": "vbmeta",
+   "sha256": "575c93b64a8df94e952b28b493802edf6e9dc6064205151d39bf2fbe1ef9544f",
+   "size": 11796480,
+   "source": "device"
+  },
+  {
+   "accepted_extract_sha256": [
+    "208029f309340b447e08f7eee98fa4e5934be12414eac5757097bcb6026e0f05",
+    "3eec3a0f2a715823c7b861cfb4c8f34cd2d98c58117b9f74353c4b2da7b30407",
+    "bb6013ba74cc2de4d69fab9a0bb0ba32ab314254a3972e2f5fb3d7a9020aca0d",
+    "f107fe6fe08cbfcb1e0ff3662b7b856063d82b6dea8ca6edbc4c36a19c82df73"
+   ],
+   "file": "images/vendor.img",
+   "partition": "vendor",
+   "sha256": "53e3c9bbe3f4f9c126a270d0943884603f7e48ec14a0029173bfa1d6e0aa7d0f",
+   "size": 891289600,
+   "source": "device"
+  },
+  {
+   "file": "images/system.img",
+   "partition": "system",
+   "sha256": "0195a8a93ad286515c850583494b473bf1b8c231588229e9c103236db7f99e59",
+   "size": 1413480448,
+   "source": "release"
+  }
+ ],
+ "model": "TAB-A05-BA1",
+ "name": "Mefes - TAB-A05-BA1 ROM",
+ "notes": "Mefes - TAB-A05-BA1 ROM 2.2-avb31: stock vbmeta (no options) + vendor-mefes13-v4 + system-mefes13-avb31, verified on-device 2027-01-01. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM-); vendor/vbmeta are never redistributed: extracted from the user's device, vendor is patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) SHA pinned, still disabled pending on-device A/B, default OFF.",
+ "product": "a05ba",
+ "release_repo": "massangoDa/Mefes-TAB-A05-BA1-ROM-",
+ "release_tag": "v2.2-avb31",
+ "root": {
+  "enabled": false,
+  "note": "Magisk v27.0 official APK SHA-256 pinned 2027-01-01; enable only after on-device A/B. Default OFF.",
+  "sha256": "f511bd33d3242911d05b0939f910a3133ef2ba0e0ff1e098128f9f3cd0c16610",
+  "size": 12498796,
+  "url": "https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk",
+  "version": "27.0"
+ },
+ "version": "2.2-avb31"
+}
