@@ -12,6 +12,9 @@
   に各コンポーネントの表記が同梱されている。
 - Lawnchair — Apache License 2.0
 - Material Files — GPL-3.0 (ソースは公式リポジトリで入手可能)
+- Cromite System WebView 153 — GPL-3.0。インストーラーが任意アプリとして
+  取得する arm64 のみの再パッケージ (stub と同署名に再署名)。
+  ソースは https://github.com/uazo/cromite で入手可能
 - TrebleApp (phh) — GPL-3.0。日本語化RROは自作
 - WebViewStub — 自作 (MIT、インストーラーと同梱のLICENSE)
 

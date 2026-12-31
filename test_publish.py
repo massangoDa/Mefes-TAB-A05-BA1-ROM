@@ -158,7 +158,7 @@ def test_real_manifest_publish_shape():
     assert core.image_url(m, m.image("vendor")) == ""
     apps = [a.id for a in core.load_apps(here / "manifest.json")]
     assert apps == ["firefox", "lawnchair", "materialfiles",
-                    "fossifyclock", "fossifygallery"]
+                    "fossifyclock", "fossifygallery", "webview"]
     ready, _ = core.root_ready(m)
     assert not ready  # disabled until pinned SHA + on-device A/B
 

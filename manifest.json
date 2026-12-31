@@ -60,6 +60,18 @@
    "size": 17488062,
    "url": "https://github.com/FossifyOrg/Gallery/releases/download/1.14.3/gallery-52-foss-arm64-v8a-release.apk",
    "version": "1.14.3"
+  },
+  {
+   "default_checked": true,
+   "file": "MefesWebView-153.0.8010.37-arm64.apk",
+   "id": "webview",
+   "name": "Android System WebView",
+   "note": "WebViewを使うアプリ用 (Cromite 153、arm64のみ)",
+   "package": "com.android.webview",
+   "sha256": "dad07d8f98aaf7182f581b2184430c6554d0ebf688a0e742403caaf9cc2ab5d8",
+   "size": 196282344,
+   "url": "https://github.com/massangoDa/Mefes-TAB-A05-BA1-ROM/releases/download/v3.1-avb40/MefesWebView-153.0.8010.37-arm64.apk",
+   "version": "153.0.8010.37"
   }
  ],
  "images": [
@@ -89,17 +101,17 @@
   {
    "file": "images/system.img",
    "partition": "system",
-   "sha256": "d0d1a8e95126c51e0422e3128f1f23a27cf850153424e5db82ab0164d1eb0db3",
+   "sha256": "bac5eac9291b2976d24fb1a7ce871c28e86295905dbd4238faa19c3d227991f0",
    "size": 1413480448,
    "source": "release"
   }
  ],
  "model": "TAB-A05-BA1",
  "name": "Mefes - TAB-A05-BA1 ROM",
- "notes": "Mefes - TAB-A05-BA1 ROM 3.0-avb39: stock vbmeta + vendor-mefes13-v4 + system-mefes13-avb39, verified on-device 2027-01-01 (boot_completed=1, FATAL 0, ANR 0, HOME Lawnchair). phh superuser removed; on-boot optimization v8; HWUI cache and log suppression. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM); vendor/vbmeta are never redistributed: extracted from the user's device, vendor patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) optional, default OFF.",
+ "notes": "Mefes - TAB-A05-BA1 ROM 3.1-avb40: stock vbmeta + vendor-mefes13-v4 + system-mefes13-avb40, verified on-device 2027-01-01 (boot_completed=1, FATAL 0, ANR 0, HOME Lawnchair). Real WebView (Cromite 153 arm64, re-signed to match the system stub) is installed by Mefes Tools as an optional app, default ON; on-boot v9 dexopts it and disables Turbo. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM); vendor/vbmeta are never redistributed: extracted from the user's device, vendor patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) optional, default OFF.",
  "product": "a05ba",
  "release_repo": "massangoDa/Mefes-TAB-A05-BA1-ROM",
- "release_tag": "v3.0-avb39",
+ "release_tag": "v3.1-avb40",
  "root": {
   "enabled": false,
   "note": "Magisk v27.0 official APK SHA-256 pinned 2027-01-01; enable only after on-device A/B. Default OFF.",
@@ -108,5 +120,5 @@
   "url": "https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk",
   "version": "27.0"
  },
- "version": "3.0-avb39"
+ "version": "3.1-avb40"
 }

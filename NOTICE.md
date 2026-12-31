@@ -10,6 +10,9 @@ official distribution points at runtime and verifies SHA-256.
 - Firefox — MPL 2.0 (Mozilla)
 - Lawnchair — Apache License 2.0
 - Material Files — GPL-3.0
+- Cromite System WebView 153 (optional app, arm64-only repack,
+  re-signed to match the Mefes WebView stub) — GPL-3.0;
+  source: https://github.com/uazo/cromite
 - Fossify Clock / Gallery — GPL-3.0
 - Magisk (optional root, currently disabled) — GPL-3.0-or-later
 - TrebleApp (phh, in the system image) — GPL-3.0; corresponding

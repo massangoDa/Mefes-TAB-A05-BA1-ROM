@@ -17,7 +17,7 @@ class ManifestTest(unittest.TestCase):
                          {"vbmeta", "vendor", "system"})
         apps = core.load_apps(HERE / "manifest.json")
         self.assertEqual(core.default_selected_apps(apps),
-                         ["firefox", "lawnchair", "materialfiles", "fossifyclock", "fossifygallery"])
+                         ["firefox", "lawnchair", "materialfiles", "fossifyclock", "fossifygallery", "webview"])
 
     def test_forbidden_partition_rejected(self):
         with tempfile.TemporaryDirectory() as td:
@@ -94,13 +94,13 @@ class ParseTest(unittest.TestCase):
 
 
 class BootWaitTest(unittest.TestCase):
-    def test_manifest_urls_and_avb37(self):
+    def test_manifest_urls_and_avb40(self):
         apps = core.load_apps(HERE / "manifest.json")
         self.assertTrue(all(a.url.startswith("https://") for a in apps))
         m = core.Manifest.load(HERE / "manifest.json")
-        self.assertIn("avb37", m.version)
+        self.assertIn("avb40", m.version)
         sys_img = [i for i in m.images if i.partition == "system"][0]
-        self.assertTrue(sys_img.sha256.startswith("2f8d0dcc"))
+        self.assertTrue(sys_img.sha256.startswith("bac5eac9"))
 
     def test_parse_bcb(self):
         head = b"boot-recovery\x00" + b"\x00" * 50 + b"recovery\n--reason=x\x00"
