@@ -8,7 +8,10 @@ installer as root.
 """
 from __future__ import annotations
 
-import grp
+try:
+    import grp  # POSIX only; module is imported on Windows too
+except ImportError:
+    grp = None
 import os
 import subprocess
 from dataclasses import dataclass
@@ -63,6 +66,8 @@ def check_status(rules_path: Path = RULES_PATH, username: str | None = None,
     current = installed and rules_path.read_text(
         encoding="utf-8", errors="replace") == render_udev_rules()
     try:
+        if grp is None:
+            raise KeyError("grp unavailable")
         plugdev = grp.getgrnam("plugdev")
         plugdev_exists = True
         members = set(plugdev.gr_mem)

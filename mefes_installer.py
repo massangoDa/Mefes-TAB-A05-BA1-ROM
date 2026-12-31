@@ -182,7 +182,7 @@ def offer_windows_drivers(confirm, log, fetch=None, relaunch=None,
         log(windows_drivers.MANUAL_FALLBACK_JA)
         return False
     log("[drivers] 管理者権限でドライバ導入を開始しました。"
-        "終わったら「端末を探す」をもう一度押してください。")
+        "終わったら自動で端末を探します。")
     return True
 
 
@@ -274,7 +274,7 @@ def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
         out(windows_drivers.MANUAL_FALLBACK_JA)
         return 1
     out("ドライバ導入が完了しました。インストーラーに戻って"
-        "「端末を探す」を押してください。")
+        "インストーラーに戻ると自動で端末を探します。")
     return 0
 
 
@@ -699,7 +699,9 @@ def run_gui(args) -> int:
             super().closeEvent(event)
 
     class Window(QMainWindow):
-        def __init__(self):
+        auto_detected = Signal(object)
+
+        def __init__(self, auto_detect=True):
             super().__init__()
             self.setWindowTitle(f"Mefes Tools {manifest.version}")
             self.resize(936, 640)
@@ -710,6 +712,10 @@ def run_gui(args) -> int:
             self.verified = False
             self.thread = None
             self.worker = None
+            self._auto_detect_enabled = auto_detect
+            self._detect_busy = False
+            self._detect_signature = None
+            self._auto_tools_failed = False
             self._data_before_first = True
             self._targets_before_first = (True, True)
 
@@ -746,16 +752,22 @@ def run_gui(args) -> int:
             # 1. device
             box = QGroupBox("1. 端末をつなぐ")
             v = QVBoxLayout(box)
-            self.device_label = QLabel("USBケーブルで端末をつないでください。")
+            self.device_label = QLabel(
+                "端末を探しています…\nUSBケーブルでつないでください。"
+                if auto_detect else
+                "USBケーブルで端末をつないでください。")
             self.device_label.setWordWrap(True)
             # Two wrapped lines must always fit; a compressed label
             # overlaps its own lines when the window is short.
             self.device_label.setMinimumHeight(44)
             v.addWidget(self.device_label)
-            btn = QPushButton("端末を探す")
-            btn.setObjectName("step")
+            # Detection is automatic (startup + polling); this is
+            # only a manual retry, e.g. to get the driver setup
+            # offer, so it stays quiet and never pulses.
+            btn = QPushButton("もう一度探す")
+            btn.setObjectName("quiet")
             self.detect_btn = btn
-            btn.clicked.connect(self.detect)
+            btn.clicked.connect(lambda: self.detect(manual=True))
             v.addWidget(btn)
             status_row.addWidget(box)
 
@@ -858,11 +870,14 @@ def run_gui(args) -> int:
             self.unlock_btn = QPushButton("ブートローダーをアンロックする…")
             self.unlock_btn.clicked.connect(self.unlock_flow)
             v.addWidget(self.unlock_btn)
-            self.root_check = QCheckBox("root化する (Magisk・準備中)")
-            self.root_check.setChecked(False)
             ready, why = core.root_ready(manifest)
+            self.root_check = QCheckBox(
+                "root化する (Magisk)" if ready
+                else "root化する (Magisk・準備中)")
+            self.root_check.setChecked(False)  # default OFF, opt-in only
             self.root_check.setEnabled(ready)
-            self.root_check.setToolTip(core.ROOT_WARNING_JA + " " + why)
+            self.root_check.setToolTip(
+                core.ROOT_WARNING_JA + ((" " + why) if why else ""))
             v.addWidget(self.root_check)
             self.root_label = QLabel(core.ROOT_WARNING_JA)
             self.root_label.setWordWrap(True)
@@ -974,6 +989,12 @@ def run_gui(args) -> int:
             self.setCentralWidget(root)
             self.failed_app_ids: list[str] = []
             self.refresh_summary()
+            self._detect_timer = QTimer(self)
+            self._detect_timer.setInterval(2000)
+            self._detect_timer.timeout.connect(self._auto_detect_tick)
+            self.auto_detected.connect(self._on_auto_detected)
+            if self._auto_detect_enabled:
+                QTimer.singleShot(300, self._start_auto_detect)
             incomplete = core.incomplete_journal(base_dir)
             if incomplete:
                 self.append_log("[journal] " + core.resume_advice(incomplete))
@@ -1086,7 +1107,7 @@ def run_gui(args) -> int:
             already unlocked, this stops here and the wizard (and
             any reboot or unlock command) never starts.
             """
-            self.detect()
+            self.detect(manual=True)
             if core.unlock_gate(self.device) == "already":
                 self._set_unlock_label(
                     "✓ ブートローダーは解除済みです。作業は不要です。")
@@ -1097,7 +1118,7 @@ def run_gui(args) -> int:
             wizard = UnlockWizard(self, self.device, self.tools,
                                   self.append_log)
             wizard.exec()
-            self.detect()
+            self.detect(manual=True)
             if core.unlock_status(self.device) == "already":
                 self._set_unlock_label(
                     "✓ ブートローダーは解除済みです。")
@@ -1184,9 +1205,9 @@ def run_gui(args) -> int:
                     log=self.append_log)
             return False
 
-        def detect(self, _retry=True):
+        def detect(self, _retry=True, manual=False):
             try:
-                self._detect(_retry)
+                self._detect(_retry, manual=manual)
             except Exception as exc:
                 # A Qt slot must never let an exception escape:
                 # PySide aborts the whole app.  Show it plainly.
@@ -1199,12 +1220,60 @@ def run_gui(args) -> int:
                 self.append_log(f"[device] 検出失敗: {exc!r}")
                 self.refresh_summary()
 
-        def _detect(self, _retry=True):
+        def _detect(self, _retry=True, manual=False):
             if not self.ensure_tools(fetch=True):
+                if not manual:
+                    self._auto_tools_failed = True
+                    self._detect_timer.stop()
                 return
-            self.device = safe_detect_device(self.tools["adb"],
-                                             self.tools["fastboot"])
+            info = safe_detect_device(self.tools["adb"],
+                                      self.tools["fastboot"])
+            self._apply_detected(info, _retry=_retry, manual=manual)
+
+        # -- automatic detection --------------------------------------
+        # Startup + 2s polling until a supported device is found.
+        # Read-only (adb/fastboot devices + getprop/getvar).  The
+        # probe runs off the GUI thread; the driver-setup offer is
+        # manual-only so no dialog pops up unasked while polling.
+        def _start_auto_detect(self):
+            self._auto_detect_tick()
+            if not self.device.model_ok and not self._auto_tools_failed:
+                self._detect_timer.start()
+
+        def _auto_detect_tick(self):
+            if (self._detect_busy or self._auto_tools_failed
+                    or self.device.model_ok
+                    or (self.thread is not None
+                        and self.thread.isRunning())
+                    or QApplication.activeModalWidget() is not None):
+                return
+            if self.tools is None:
+                # First tick prepares adb/fastboot (pinned official
+                # download on first run), like the old button did.
+                if not self.ensure_tools(fetch=True):
+                    self._auto_tools_failed = True
+                    self._detect_timer.stop()
+                    return
+            self._detect_busy = True
+            adb, fastboot = self.tools["adb"], self.tools["fastboot"]
+            def probe():
+                self.auto_detected.emit(
+                    safe_detect_device(adb, fastboot))
+            threading.Thread(target=probe, daemon=True).start()
+
+        def _on_auto_detected(self, info):
+            self._detect_busy = False
+            if self.thread is not None and self.thread.isRunning():
+                return
+            self._apply_detected(info, manual=False)
+
+        def _apply_detected(self, info, _retry=True, manual=False):
+            self.device = info
             d = self.device
+            signature = (d.mode, d.serial, d.model, d.product,
+                         d.unlocked, d.detail, d.mefes_version)
+            changed = signature != self._detect_signature
+            self._detect_signature = signature
             if d.mode in ("adb", "fastboot", "recovery"):
                 unlocked = {True: "解除済み", False: "未解除"}.get(
                     d.unlocked, "不明")
@@ -1212,11 +1281,23 @@ def run_gui(args) -> int:
                 self.device_label.setText(
                     f"{d.support_reason}\n"
                     f"{d.detail} / ブートローダー: {unlocked}")
+            elif not manual and d.mode == "none" \
+                    and "未許可" not in d.detail:
+                self.device_label.setText(
+                    "端末を探しています…\n"
+                    "USBケーブルでつないでください。")
             else:
                 self.device_label.setText(d.detail)
-            self.append_log(f"[device] {self.device_label.text()}")
-            if d.mode == "none" and _retry and self.offer_driver_setup():
-                self.detect(_retry=False)
+            if manual or changed:
+                self.append_log(f"[device] {self.device_label.text()}")
+            if d.model_ok:
+                self._detect_timer.stop()
+            elif manual and self._auto_detect_enabled \
+                    and not self._auto_tools_failed:
+                self._detect_timer.start()
+            if manual and d.mode == "none" and _retry \
+                    and self.offer_driver_setup():
+                self.detect(_retry=False, manual=True)
                 return
             rec = core.recommend_profile(self.device)
             if self._profile_chosen_by_user:
@@ -1291,7 +1372,9 @@ def run_gui(args) -> int:
             if running:
                 target = None
             elif not self.device.model_ok:
-                target = self.detect_btn
+                # Auto-detection is searching; waiting for the
+                # cable is not a press, so nothing pulses.
+                target = None
             elif not self.verified:
                 target = self.verify_btn
             elif not self.backup_check.isChecked():
@@ -1453,7 +1536,10 @@ def run_gui(args) -> int:
                 self, "本当に書き込みますか",
                 f"{wipe_note}\n任意アプリ: "
                 f"{', '.join(self.selected_apps()) or 'なし'}\n"
-                "アプリは書き込み前に取得・検証します。\n"
+                + ("root化: します (Magisk、bootだけ書き換え)。"
+                   + core.ROOT_WARNING_JA + "\n"
+                   if self.options().root_magisk else "")
+                + "アプリは書き込み前に取得・検証します。\n"
                 + DO_NOT_TOUCH_TEXT + "\n続けますか？")
             if answer != QMessageBox.StandardButton.Yes:
                 return
@@ -1582,7 +1668,7 @@ def run_gui(args) -> int:
     sys.excepthook = _hook
     app = QApplication(sys.argv)
     app.setApplicationName("Mefes Tools")
-    window = Window()
+    window = Window(auto_detect="--smoke" not in sys.argv)
     window.show()
     if "--smoke" in sys.argv:  # headless check: build UI, grab, quit
         from PySide6.QtCore import QTimer
@@ -1599,7 +1685,7 @@ def run_gui(args) -> int:
             if "--smoke-all" in sys.argv:
                 # Every state, separate files. Device/file states are
                 # simulated labels only; nothing touches a device.
-                assert window._pulse_target is window.detect_btn
+                assert window._pulse_target is None
                 _grab("installer-smoke-initial.png")
                 window.device = core.DeviceInfo(
                     mode="adb", serial="S1", product="a05ba",
@@ -1638,6 +1724,10 @@ def run_gui(args) -> int:
                 window.progress.setVisible(False)
                 window.log_toggle.setChecked(False)
                 window.verified = False
+                window.device = core.DeviceInfo(
+                    mode="adb", serial="S1", product="a05ba",
+                    model="Mefes vanilla", mefes_version="1.5",
+                    detail="Mefes 1.5")
                 window.pkg_label.setText(
                     "✕ ファイルが一致しません。ファイルを入れ直して、"
                     "もう一度確認してください。詳しくは実行ログへ。")
@@ -1746,6 +1836,11 @@ def cli_extract_device_images(args) -> int:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Mefes Tools")
     parser.add_argument("--manifest", default=str(HERE / "manifest.json"))
     parser.add_argument("--plan", action="store_true", help="print plan and exit")
