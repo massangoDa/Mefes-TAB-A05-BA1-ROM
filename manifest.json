@@ -89,17 +89,17 @@
   {
    "file": "images/system.img",
    "partition": "system",
-   "sha256": "3bd0ea8cd2bcc347ce30d159b29e843854a040617dcb870f512674f6c3a1637f",
+   "sha256": "2f8d0dcc4f3bca48ac42a4087b5f5faa1b36255f78ab9b7a2b3809fbeff2f0b5",
    "size": 1413480448,
    "source": "release"
   }
  ],
  "model": "TAB-A05-BA1",
  "name": "Mefes - TAB-A05-BA1 ROM",
- "notes": "Mefes - TAB-A05-BA1 ROM 2.4-avb33: stock vbmeta (no options) + vendor-mefes13-v4 + system-mefes13-avb33, verified on-device 2027-01-01. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM); vendor/vbmeta are never redistributed: extracted from the user's device, vendor is patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) SHA pinned, still disabled pending on-device A/B, default OFF.",
+ "notes": "Mefes - TAB-A05-BA1 ROM 2.8-avb37: stock vbmeta + vendor-mefes13-v4 + system-mefes13-avb37, verified on-device 2027-01-01 (boot_completed=1, FATAL 0, HOME Lawnchair). Boot animation lightened with black background; on-boot optimization v7. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM); vendor/vbmeta are never redistributed: extracted from the user's device, vendor patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) still disabled, default OFF.",
  "product": "a05ba",
  "release_repo": "massangoDa/Mefes-TAB-A05-BA1-ROM",
- "release_tag": "v2.4-avb33",
+ "release_tag": "v2.8-avb37",
  "root": {
   "enabled": false,
   "note": "Magisk v27.0 official APK SHA-256 pinned 2027-01-01; enable only after on-device A/B. Default OFF.",
@@ -108,5 +108,5 @@
   "url": "https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk",
   "version": "27.0"
  },
- "version": "2.4-avb33"
+ "version": "2.8-avb37"
 }
