@@ -94,13 +94,13 @@ class ParseTest(unittest.TestCase):
 
 
 class BootWaitTest(unittest.TestCase):
-    def test_manifest_urls_and_avb31(self):
+    def test_manifest_urls_and_avb33(self):
         apps = core.load_apps(HERE / "manifest.json")
         self.assertTrue(all(a.url.startswith("https://") for a in apps))
         m = core.Manifest.load(HERE / "manifest.json")
-        self.assertIn("avb31", m.version)
+        self.assertIn("avb33", m.version)
         sys_img = [i for i in m.images if i.partition == "system"][0]
-        self.assertTrue(sys_img.sha256.startswith("0195a8a9"))
+        self.assertTrue(sys_img.sha256.startswith("3bd0ea8c"))
 
     def test_parse_bcb(self):
         head = b"boot-recovery\x00" + b"\x00" * 50 + b"recovery\n--reason=x\x00"
