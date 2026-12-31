@@ -7,6 +7,8 @@ Android 9で止まっていた端末を、Android 13で使うためのもの。
 GMSなし。初期アプリはLawnchair、Firefox、Material Files、
 Fossify Clock、Fossify Galleryだけ。
 
+[紹介ページ](https://example.invalid/mefes) / [詳しいインストール方法](https://example.invalid/mefes/install)
+
 ## 対象機種
 
 チャレンジタッチNext（TAB-A05-BA1）のみ。
