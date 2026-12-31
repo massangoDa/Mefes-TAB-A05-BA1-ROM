@@ -100,7 +100,7 @@ class BootWaitTest(unittest.TestCase):
         m = core.Manifest.load(HERE / "manifest.json")
         self.assertIn("avb37", m.version)
         sys_img = [i for i in m.images if i.partition == "system"][0]
-        self.assertTrue(sys_img.sha256.startswith("3bd0ea8c"))
+        self.assertTrue(sys_img.sha256.startswith("2f8d0dcc"))
 
     def test_parse_bcb(self):
         head = b"boot-recovery\x00" + b"\x00" * 50 + b"recovery\n--reason=x\x00"
