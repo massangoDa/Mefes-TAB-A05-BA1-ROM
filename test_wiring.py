@@ -609,3 +609,65 @@ class RecoveryExtractFlowTest(unittest.TestCase):
         self.assertIn("端末の電源を切って、USBをつないでください…",
                       statuses)
         self.assertIn("recoveryに飛ばします…", statuses)
+
+
+class ChunkedExtractTest(unittest.TestCase):
+    """Real device: one 850 MiB exec-out stream ended at 504059392
+    bytes with rc=0.  Chunked slices must re-fetch a short slice."""
+
+    def _proc(self, data, rc=0):
+        import io
+
+        class Proc:
+            stdout = io.BytesIO(data)
+            stderr = io.BytesIO(b"")
+
+            def wait(self):
+                return rc
+        return Proc()
+
+    def test_short_chunk_is_refetched(self):
+        import hashlib
+        data = bytes(range(256)) * 4096  # 1 MiB
+        img = core.ImageEntry(
+            partition="vendor", file="images/vendor.img",
+            sha256=hashlib.sha256(data).hexdigest(),
+            size=len(data), source="device")
+        calls = []
+
+        def popen(cmd, **kw):
+            calls.append(cmd[-1])
+            if len(calls) == 1:
+                return self._proc(data[:504059])  # cut mid-stream, rc=0
+            return self._proc(data)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = core.extract_device_image(
+                "adb", img, Path(td), serial="S1", popen=popen,
+                methods=("direct",))
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("skip=0", calls[0])
+        self.assertIn("count=1", calls[0])
+
+    def test_trailing_padding_truncated(self):
+        import hashlib
+        data = b"B" * 4096
+        img = core.ImageEntry(
+            partition="vbmeta", file="images/vbmeta.img",
+            sha256=hashlib.sha256(data).hexdigest(),
+            size=len(data), source="device")
+        with tempfile.TemporaryDirectory() as td:
+            path = core.extract_device_image(
+                "adb", img, Path(td), serial="S1",
+                popen=lambda cmd, **kw: self._proc(data + b"\0" * 8192),
+                methods=("direct",))
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_failure_message_not_duplicated(self):
+        msg = core._extract_failure_message(
+            "vbmeta/vendor",
+            ValueError("vendorの転送が途中で切れました "
+                       "(rc=0, 504059392/891289600 bytes)"))
+        self.assertEqual(msg.count("ファイルを確認する"), 1)
+        self.assertIn("USBポートかケーブルを変えて", msg)

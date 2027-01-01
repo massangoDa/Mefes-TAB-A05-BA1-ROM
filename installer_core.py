@@ -787,45 +787,96 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
     Read-only on the device (dd from by-name).  Plain shell cannot
     read block devices, so this tries, in order: direct dd (recovery
     / adb root), then Magisk `su -c dd` (rooted Mefes; the device may
-    show a Magisk permission prompt).  Size must match the manifest;
-    a short/failed read keeps nothing.
+    show a Magisk permission prompt).
+
+    The transfer is chunked (64 MiB dd skip/count slices, each slice
+    retried): a single 850 MiB exec-out stream was observed on a real
+    device to end early with rc=0 (504059392 of 891289600 bytes), so
+    a short slice is re-fetched instead of failing the whole image.
+    Extra trailing padding beyond the manifest size is truncated.
     """
     dest = extracted_image_path(img, Path(cache_dir))
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    dd = (f"dd if=/dev/block/by-name/{img.partition} "
-          "bs=1048576 2>/dev/null")
-    # Recovery toybox dd prints its record summary; without the
-    # redirect it lands in the image stream (+95 bytes on boot).
-    attempts = [dd if m == "direct" else f"su -c '{dd}'"
-                for m in methods]
     popen = popen or hidden_process.popen
-    last = ""
-    for shell_cmd in attempts:
+    mib = 1048576
+    chunk_mib = 64
+
+    def fetch(shell_cmd: str, want: int) -> tuple[bytes, int, str]:
         cmd = _adb_cmd(adb, serial, "exec-out", shell_cmd)
         proc = popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        written = 0
-        with tmp.open("wb") as fh:
-            while True:
-                buf = proc.stdout.read(1024 * 256)
-                if not buf:
-                    break
-                fh.write(buf)
-                written += len(buf)
-                if progress and img.size:
-                    progress(img.partition, written, img.size, "取り出し")
+        data = proc.stdout.read() if proc.stdout else b""
         err = (proc.stderr.read().decode("utf-8", "replace")
                if proc.stderr else "")
-        rc = proc.wait()
-        if rc == 0 and (not img.size or written == img.size):
+        return data[:want] if want else data, proc.wait(), err.strip()
+
+    last = ""
+    for method in methods:
+        def dd_cmd(skip_mib: int, count_mib: int) -> str:
+            # Recovery toybox dd prints its record summary; without the
+            # redirect it lands in the image stream (+95 bytes on boot).
+            dd = (f"dd if=/dev/block/by-name/{img.partition} "
+                  f"bs={mib} skip={skip_mib} count={count_mib} "
+                  "2>/dev/null")
+            return dd if method == "direct" else f"su -c '{dd}'"
+
+        if not img.size:
+            data, rc, err = fetch(dd_cmd(0, 0).replace(" count=0", ""), 0)
+            if rc == 0 and data:
+                tmp.write_bytes(data)
+                tmp.replace(dest)
+                return dest
+            last = f"rc={rc}, {len(data)} bytes" + (f", {err}" if err else "")
+            continue
+
+        written = 0
+        ok = True
+        with tmp.open("wb") as fh:
+            offset = 0
+            while offset < img.size:
+                want = min(chunk_mib * mib, img.size - offset)
+                count_mib = -(-want // mib)
+                got = b""
+                for _try in range(3):
+                    got, rc, err = fetch(dd_cmd(offset // mib, count_mib),
+                                         want)
+                    if rc == 0 and len(got) == want:
+                        break
+                    last = (f"rc={rc}, {offset + len(got)}/{img.size} bytes"
+                            + (f", {err}" if err else ""))
+                    got = b""
+                    if offset == 0 and rc != 0:
+                        break  # no permission: next method, no retry
+                if len(got) != want:
+                    ok = False
+                    break
+                fh.write(got)
+                written += len(got)
+                offset += want
+                if progress:
+                    progress(img.partition, written, img.size, "取り出し")
+        if ok and written == img.size:
             tmp.replace(dest)
             return dest
-        last = f"rc={rc}, {written} bytes" + (f", {err.strip()}" if err.strip() else "")
     tmp.unlink(missing_ok=True)
+    if "bytes" in last and not last.startswith("rc=0, 0/"):
+        raise ValueError(
+            f"{img.partition}の転送が途中で切れました ({last})")
     raise ValueError(
-        f"{img.partition}を端末から取り出せませんでした ({last})。"
-        "ケーブルを差し直して、もう一度「ファイルを確認する」を"
-        "押してください。")
+        f"{img.partition}を読み取れませんでした ({last})")
+
+def _extract_failure_message(names: str, error: Exception) -> str:
+    """One short next action, matched to why extraction failed."""
+    text = str(error)
+    if "途中で切れ" in text:
+        return (f"{names}の転送が途中で切れました。USBポートか"
+                "ケーブルを変えて、もう一度「ファイルを確認する」を"
+                f"押してください。({text})")
+    if "読み取れません" in text:
+        return (f"{names}を読み取れませんでした。端末画面で許可が"
+                "出ていたら許可して、もう一度「ファイルを確認する」を"
+                f"押してください。({text})")
+    return f"{names}を取り出せませんでした。({text})"
 
 
 def ensure_device_image(manifest: Manifest, img: ImageEntry,
@@ -963,9 +1014,7 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
     except Exception:
         pass
     if error is not None:
-        raise ValueError(
-            f"{names}を取り出せませんでした。ケーブルを差し直して、"
-            f"もう一度「ファイルを確認する」を押してください。({error})")
+        raise ValueError(_extract_failure_message(names, error))
     for img in missing:
         resolved[img.partition] = resolve_image(
             manifest, img, base_dir, cache_dir, progress=progress)
@@ -1080,9 +1129,7 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
     booted = wait_for_boot(adb, serial, emit=lambda m: None,
                            runner=runner, sleep=sleep)
     if error is not None:
-        raise ValueError(
-            f"{names}を取り出せませんでした。ケーブルを差し直して、"
-            f"もう一度「ファイルを確認する」を押してください。({error})")
+        raise ValueError(_extract_failure_message(names, error))
     if not booted:
         raise ValueError(
             "取り出しは終わりましたが、通常起動を確認できませんでした。"
