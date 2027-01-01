@@ -172,15 +172,29 @@ def safe_detect_device(adb, fastboot, detect=None):
                     f"確認して、もう一度押してください。({exc})"))
 
 
+def _hvci_on(hvci_check=None):
+    """Memory integrity definitely on?  Unknown counts as no."""
+    check = hvci_check or windows_drivers.memory_integrity_enabled
+    try:
+        return check() is True
+    except Exception:
+        return False
+
+
 def offer_windows_drivers(confirm, log, fetch=None, relaunch=None,
-                          cache_dir=None):
+                          cache_dir=None, hvci_check=None):
     """Unelevated fetch, then elevated --install-drivers relaunch.
 
     Returns True if the elevated step was launched.  The driver
     install itself runs in the elevated copy; this process only
     guides.  Declining UAC or a fetch failure shows the manual
-    fallback instead of pretending success.
+    fallback instead of pretending success.  If memory integrity
+    (HVCI) is on, the guidance is shown BEFORE confirming or
+    installing: staging would succeed but usb2ser.sys cannot load.
+    The user still decides; we never turn HVCI off ourselves.
     """
+    if _hvci_on(hvci_check):
+        log("[drivers] " + windows_drivers.HVCI_GUIDANCE_JA)
     if not confirm():
         log("[drivers] ドライバ導入を見送りました。")
         return False
@@ -207,6 +221,45 @@ def offer_windows_drivers(confirm, log, fetch=None, relaunch=None,
     log("[drivers] 管理者権限でドライバ導入を開始しました。"
         "終わったら自動で端末を探します。")
     return True
+
+
+def run_windows_driver_install(log, offer=None, hvci_check=None,
+                               find_ports=None, without_driver=None,
+                               wait=None):
+    """Verify-time automatic driver install (Windows).
+
+    Returns True once the VCOM driver binds (or the preloader
+    instance is gone), False if it never binds.  If memory
+    integrity (HVCI) is on, usb2ser.sys cannot load no matter
+    what gets installed, and turning it off needs a reboot
+    anyway: show the guidance and raise ValueError with it
+    instead of burning the bind wait on a certain failure.
+    installer_core surfaces that message as-is.
+    """
+    if _hvci_on(hvci_check):
+        log(windows_drivers.HVCI_GUIDANCE_JA)
+        raise ValueError(
+            "MediaTekドライバを導入しても読み込めない状態です。\n"
+            + windows_drivers.HVCI_GUIDANCE_JA
+            + "\n切って再起動したら、もう一度「ファイルを確認する」"
+              "を押してください。")
+    if offer is None:
+        # Already checked above; do not warn twice.
+        offer = lambda: offer_windows_drivers(
+            confirm=lambda: True, log=log, hvci_check=lambda: False)
+    if not offer():
+        return False
+    log("MediaTekドライバを導入しています…")
+    find_ports = find_ports or bootseq.find_preloader_ports
+    without_driver = without_driver or bootseq.preloader_without_driver
+    wait = wait or (lambda: threading.Event().wait(2))
+    for _ in range(60):
+        if find_ports():
+            return True
+        if not without_driver():
+            return True
+        wait()
+    return False
 
 
 def offer_linux_udev(confirm, log, status=None, install=None,
@@ -237,7 +290,8 @@ def offer_linux_udev(confirm, log, status=None, install=None,
 
 def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
                         is_admin=None, relaunch=None, force_bind=None,
-                        cache_dir=None, out=print) -> int:
+                        cache_dir=None, out=print,
+                        hvci_check=None) -> int:
     """--install-drivers: the elevated Windows driver step.
 
     --dry-run prints the exact plan and installs nothing (also how
@@ -247,6 +301,11 @@ def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
     os_name = os_name or platform_support.detect_os()
     cache = cache_dir or artifacts.cache_dir_for("windows")
     plan = windows_drivers.driver_install_plan(cache)
+    if _hvci_on(hvci_check):
+        # Before installing: staging succeeds under HVCI but
+        # usb2ser.sys will not load until it is turned off and
+        # the PC rebooted.  Guidance only; never change it here.
+        out(windows_drivers.HVCI_GUIDANCE_JA)
     if getattr(args, "dry_run", False):
         out("ドライバ導入計画 (dry-run: 何も導入しません)")
         for step in plan:
@@ -295,6 +354,7 @@ def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
     if failures:
         out("一部失敗しました: " + ", ".join(failures))
         out(windows_drivers.MANUAL_FALLBACK_JA)
+        out(windows_drivers.HVCI_POSSIBILITY_JA)
         return 1
     out("ドライバ導入が完了しました。"
         "インストーラーに戻ると自動で端末を探します。")
@@ -1180,12 +1240,16 @@ def run_gui(args) -> int:
                     return False
                 names = ", ".join(
                     f"{d.vid_pid[0]}:{d.vid_pid[1]}" for d in targets)
+                text = (f"ドライバが当たっていない端末 ({names}) が"
+                        "あります。公式ドライバを取得して、"
+                        "管理者権限 (UAC) で導入しますか？")
+                if _hvci_on():
+                    # On screen before installing, not only in
+                    # the log: it will not load as-is.
+                    text += "\n\n" + windows_drivers.HVCI_GUIDANCE_JA
                 offer_windows_drivers(
                     confirm=lambda: QMessageBox.question(
-                        self, "USBドライバの導入",
-                        f"ドライバが当たっていない端末 ({names}) が"
-                        "あります。公式ドライバを取得して、"
-                        "管理者権限 (UAC) で導入しますか？"
+                        self, "USBドライバの導入", text
                         ) == QMessageBox.StandardButton.Yes,
                     log=self.append_log)
                 return False
@@ -1365,23 +1429,12 @@ def run_gui(args) -> int:
                 # Run the driver install automatically (the UAC
                 # prompt is the confirmation), then wait until the
                 # driver binds.  Runs on the verify worker thread;
-                # status goes through the Qt signal.
+                # status goes through the Qt signal.  HVCI on raises
+                # ValueError with the guidance (see the helper).
                 def log(message):
                     self.verify_status.emit(
                         str(message).replace("[drivers] ", ""))
-                launched = offer_windows_drivers(
-                    confirm=lambda: True, log=log)
-                if not launched:
-                    return False
-                self.verify_status.emit(
-                    "MediaTekドライバを導入しています…")
-                for _ in range(60):
-                    if bootseq.find_preloader_ports():
-                        return True
-                    if not bootseq.preloader_without_driver():
-                        return True
-                    threading.Event().wait(2)
-                return False
+                return run_windows_driver_install(log=log)
 
             install_drivers = (install_drivers_cb
                                if self.os_name == "windows" else None)
@@ -1407,7 +1460,11 @@ def run_gui(args) -> int:
                             progress=progress,
                             status=lambda m: self.verify_status.emit(m),
                             fastboot=fastboot,
-                            install_drivers=install_drivers)
+                            install_drivers=install_drivers,
+                            driver_failure_hint=(
+                                windows_drivers.HVCI_POSSIBILITY_JA
+                                if self.os_name == "windows"
+                                else ""))
                         return got, None
                     except (FileNotFoundError, ValueError) as exc:
                         return {}, str(exc)

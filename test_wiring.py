@@ -94,6 +94,33 @@ class WindowsOfferTest(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(order, ["fetch", ("--install-drivers",)])
 
+    def test_hvci_on_warns_before_confirm_and_still_offers(self):
+        events = []
+        ok = gui.offer_windows_drivers(
+            confirm=lambda: events.append("confirm") or True,
+            log=lambda m: events.append("log:" + m),
+            fetch=lambda cache: events.append("fetch"),
+            relaunch=lambda argv: events.append("relaunch") or True,
+            cache_dir=Path("/tmp/cache"), hvci_check=lambda: True)
+        self.assertTrue(ok)
+        guidance = next(i for i, e in enumerate(events)
+                        if "メモリ整合性" in e)
+        self.assertLess(guidance, events.index("confirm"))
+        self.assertLess(guidance, events.index("fetch"))
+        self.assertIn("必ずオンに戻し", events[guidance])
+
+    def test_hvci_off_or_unknown_no_warning(self):
+        for value in (False, None):
+            logs = []
+            ok = gui.offer_windows_drivers(
+                confirm=lambda: True, log=logs.append,
+                fetch=lambda cache: None,
+                relaunch=lambda argv: True,
+                cache_dir=Path("/tmp/cache"),
+                hvci_check=lambda v=value: v)
+            self.assertTrue(ok)
+            self.assertFalse(any("メモリ整合性" in m for m in logs))
+
     def test_uac_declined_shows_manual_fallback(self):
         logs = []
         ok = gui.offer_windows_drivers(
@@ -102,6 +129,50 @@ class WindowsOfferTest(unittest.TestCase):
             cache_dir=Path("/tmp/cache"))
         self.assertFalse(ok)
         self.assertTrue(any("デバイスマネージャー" in m for m in logs))
+
+
+class VerifyDriverInstallTest(unittest.TestCase):
+    """run_windows_driver_install: the verify-time auto install."""
+
+    def test_hvci_on_raises_guidance_without_installing(self):
+        logs, offers = [], []
+        with self.assertRaises(ValueError) as ctx:
+            gui.run_windows_driver_install(
+                log=logs.append,
+                offer=lambda: offers.append(True) or True,
+                hvci_check=lambda: True)
+        self.assertEqual(offers, [])
+        self.assertIn("メモリ整合性", str(ctx.exception))
+        self.assertIn("必ずオンに戻し", str(ctx.exception))
+        self.assertIn("ファイルを確認する", str(ctx.exception))
+        self.assertTrue(any("メモリ整合性" in m for m in logs))
+
+    def test_binds_after_install(self):
+        ports = iter([[], ["COM3"]])
+        ok = gui.run_windows_driver_install(
+            log=lambda m: None, offer=lambda: True,
+            hvci_check=lambda: False,
+            find_ports=lambda: next(ports),
+            without_driver=lambda: True,
+            wait=lambda: None)
+        self.assertTrue(ok)
+
+    def test_never_binds_returns_false(self):
+        waits = []
+        ok = gui.run_windows_driver_install(
+            log=lambda m: None, offer=lambda: True,
+            hvci_check=lambda: None,
+            find_ports=lambda: [],
+            without_driver=lambda: True,
+            wait=lambda: waits.append(True))
+        self.assertFalse(ok)
+        self.assertEqual(len(waits), 60)
+
+    def test_offer_declined_returns_false(self):
+        ok = gui.run_windows_driver_install(
+            log=lambda m: None, offer=lambda: False,
+            hvci_check=lambda: False)
+        self.assertFalse(ok)
 
 
 class LinuxUdevOfferTest(unittest.TestCase):
@@ -185,6 +256,42 @@ class InstallDriversCliTest(unittest.TestCase):
         self.assertEqual(len(ran), 3)  # pnputil x2 + rescan
         self.assertEqual(binds[0][0], r"USB\VID_0E8D&PID_201C")
         self.assertTrue(binds[0][1].endswith("android_winusb.inf"))
+
+    def test_hvci_on_warns_before_installing(self):
+        out = []
+        rc = gui.cli_install_drivers(
+            self.args(), os_name="windows", is_admin=lambda: True,
+            fetch=lambda cache: None,
+            runner=lambda argv, capture_output=True, text=True:
+                subprocess.CompletedProcess(argv, 0, "", ""),
+            force_bind=lambda hid, inf: (True, 0),
+            out=out.append, cache_dir=Path("/tmp/cache"),
+            hvci_check=lambda: True)
+        self.assertEqual(rc, 0)
+        guidance = next(i for i, m in enumerate(out)
+                        if "メモリ整合性" in m)
+        first_step = next(i for i, m in enumerate(out)
+                          if m.startswith("- "))
+        self.assertLess(guidance, first_step)
+
+    def test_failure_shows_hvci_possibility(self):
+        # Even when detection said off/unknown (e.g. toggled off
+        # but not yet rebooted), a failed bind must name HVCI as
+        # a possible cause, not end at "could not install".
+        out = []
+        rc = gui.cli_install_drivers(
+            self.args(), os_name="windows", is_admin=lambda: True,
+            fetch=lambda cache: None,
+            runner=lambda argv, capture_output=True, text=True:
+                subprocess.CompletedProcess(argv, 0, "", ""),
+            force_bind=lambda hid, inf: (False, 0xE000020B),
+            out=out.append, cache_dir=Path("/tmp/cache"),
+            hvci_check=lambda: False)
+        self.assertEqual(rc, 1)
+        text = "\n".join(out)
+        self.assertIn("メモリ整合性（HVCI）が原因の可能性", text)
+        self.assertIn("必ずオンに戻し", text)
+        self.assertIn("デバイスマネージャー", text)
 
     def test_force_bind_failure_shows_manual_fallback(self):
         out = []
@@ -826,6 +933,51 @@ class RecoveryExtractFlowTest(unittest.TestCase):
         self.assertIn("管理者権限の許可", str(ctx.exception))
         self.assertIn("ファイルを確認する", str(ctx.exception))
         self.assertNotIn("先にやってください", str(ctx.exception))
+
+    def test_driver_failure_shows_hvci_possibility_hint(self):
+        # Bind failure on Windows: the error must carry the HVCI
+        # possibility guidance, not end at "could not install".
+        (imgs, manifest, cmds, runner2, popen, FakeBootseq,
+         install_drivers, install_calls) = self._driver_harness(False)
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            with self.assertRaises(ValueError) as ctx:
+                core.ensure_device_images(
+                    manifest, imgs, base, cache, adb="adb",
+                    fastboot="fastboot", device_mode="none",
+                    popen=popen, runner=runner2,
+                    sleep=lambda s: None, bootseq_mod=FakeBootseq,
+                    install_drivers=install_drivers,
+                    driver_failure_hint=(
+                        windows_drivers.HVCI_POSSIBILITY_JA))
+        self.assertIn("メモリ整合性（HVCI）が原因の可能性",
+                      str(ctx.exception))
+        self.assertIn("必ずオンに戻し", str(ctx.exception))
+
+    def test_driver_callback_value_error_surfaces_as_is(self):
+        # HVCI-on fail-fast: the callback's guidance reaches the
+        # screen unwrapped (no misleading UAC wording around it).
+        (imgs, manifest, cmds, runner2, popen, FakeBootseq,
+         _install, _calls) = self._driver_harness(False)
+
+        def install_drivers():
+            raise ValueError(windows_drivers.HVCI_GUIDANCE_JA)
+
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            with self.assertRaises(ValueError) as ctx:
+                core.ensure_device_images(
+                    manifest, imgs, base, cache, adb="adb",
+                    fastboot="fastboot", device_mode="none",
+                    popen=popen, runner=runner2,
+                    sleep=lambda s: None, bootseq_mod=FakeBootseq,
+                    install_drivers=install_drivers,
+                    driver_failure_hint=(
+                        windows_drivers.HVCI_POSSIBILITY_JA))
+        self.assertEqual(str(ctx.exception),
+                         windows_drivers.HVCI_GUIDANCE_JA)
 
 
 class ChunkedExtractTest(unittest.TestCase):

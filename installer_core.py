@@ -957,6 +957,7 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
                           cache_dir, adb, fastboot, names, progress,
                           say, popen, run, sleep, bootseq_mod=None,
                           install_drivers=None,
+                          driver_failure_hint="",
                           prompt="端末の電源を切って、USBをつないでください…",
                           replug_prompt=None, replug_after=45):
     """Extract vendor/vbmeta with no USB debugging authorization.
@@ -1010,20 +1011,28 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
                         "ドライバ導入から自動で進めます。")
                 say("MediaTekドライバを導入しています…"
                     "管理者権限の許可が出たら許可してください")
+                # e.g. HVCI guidance: a bind failure must not end
+                # with a bare "could not install".
+                hint = (f"\n{driver_failure_hint}"
+                        if driver_failure_hint else "")
                 try:
                     installed = install_drivers()
+                except ValueError:
+                    # The callback already produced the user-facing
+                    # reason (e.g. HVCI on, with guidance).
+                    raise
                 except Exception as exc:
                     raise ValueError(
                         "MediaTekドライバを導入できませんでした。"
                         "管理者権限の許可が出たら許可して、"
                         "もう一度「ファイルを確認する」を"
-                        f"押してください。({exc})")
+                        f"押してください。({exc}){hint}")
                 if not installed:
                     raise ValueError(
                         "MediaTekドライバを導入できませんでした。"
                         "管理者権限の許可が出たら許可して、"
                         "もう一度「ファイルを確認する」を"
-                        "押してください。")
+                        f"押してください。{hint}")
                 # The ~3 s preloader window is long gone by now;
                 # a replug re-creates it.  Restart the wait so the
                 # user gets a full window after replugging.
@@ -1111,7 +1120,8 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
                          status=None, popen=None, runner=None,
                          sleep=None, fastboot: str = "",
                          bootseq_mod=None,
-                         install_drivers=None) -> dict[str, Path]:
+                         install_drivers=None,
+                         driver_failure_hint="") -> dict[str, Path]:
     """Resolve vendor/vbmeta, extracting from the device if missing.
 
     Mainline (first install, stock, no root): reboot the connected
@@ -1156,7 +1166,8 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
             adb=adb, fastboot=fastboot, names=names,
             progress=progress, say=say, popen=popen, run=run,
             sleep=sleep, bootseq_mod=bootseq_mod,
-            install_drivers=install_drivers)
+            install_drivers=install_drivers,
+            driver_failure_hint=driver_failure_hint)
     if not adb or not serial:
         raise ValueError(
             f"{names}がまだありません。端末をUSBでつないで、"
@@ -1183,6 +1194,7 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
                 progress=progress, say=say, popen=popen, run=run,
                 sleep=sleep, bootseq_mod=bootseq_mod,
                 install_drivers=install_drivers,
+                driver_failure_hint=driver_failure_hint,
                 prompt="そのまま待ってください…",
                 replug_prompt="電池の画面のままなら、USBを抜き差ししてください…")
 

@@ -25,6 +25,14 @@ What Windows needs:
   We never edit the INF (breaks its catalog signature) and never ask
   the user to disable driver signature enforcement or use Zadig.
 
+Memory integrity (HVCI) blocks the VCOM driver: usb2ser.sys
+(3.0.1504.0, 2016) is Microsoft-signed but not HVCI-compatible, so
+with memory integrity on, Windows 11 Code Integrity refuses to load
+it (event 3111; seen on a real machine 2027-01-01).  No signed,
+HVCI-compatible replacement is publicly available (MediaTek's own
+distribution is login-gated), so the installer only detects this
+and explains it -- it must NEVER turn memory integrity off itself.
+
 Driver installation needs administrator rights; the installer
 relaunches only the driver step elevated (UAC prompt), the main
 installer stays unelevated.
@@ -222,6 +230,58 @@ def force_bind_google_inf(hardware_id: str, inf_path: Path) -> tuple[bool, int]:
         INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE,
         ctypes.byref(reboot))
     return bool(ok), (0 if ok else ctypes.get_last_error())
+
+
+# Shown before installing when HVCI is on, and after a failed bind
+# as a possible cause.  Short on purpose; every line flush-left so
+# the GUI log filter keeps it.
+HVCI_GUIDANCE_JA = """\
+メモリ整合性（HVCI）が有効なWindowsでは、MediaTekドライバ（usb2ser.sys）がブロックされ、導入しても読み込めません。
+一時的に切る場合：Windowsセキュリティ → デバイスセキュリティ → コア分離 → メモリ整合性をオフ → 再起動
+切っている間はセキュリティが下がります。終わったら同じ場所で必ずオンに戻し、再起動してください。
+切らずに済ませたい場合はLinux版で実行してください。"""
+
+HVCI_POSSIBILITY_JA = (
+    "ドライバが当たらない場合は、メモリ整合性（HVCI）が"
+    "原因の可能性があります。\n" + HVCI_GUIDANCE_JA)
+
+_HVCI_REGISTRY_KEY = (
+    r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios"
+    r"\HypervisorEnforcedCodeIntegrity")
+
+
+def _read_hvci_enabled_value():
+    """Registry Enabled DWORD for HVCI, or None if not present."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            _HVCI_REGISTRY_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, "Enabled")
+    except OSError:
+        return None
+    return value
+
+
+def memory_integrity_enabled(reader=None):
+    """True/False if HVCI is configured on/off, None if unknown.
+
+    Reads HKLM\\...\\HypervisorEnforcedCodeIntegrity\\Enabled, the
+    value the Windows Security memory-integrity toggle sets.
+    A missing key/value, a non-Windows host, or any read error is
+    None (unknown), never a guess.  Read-only: this never writes
+    the registry or changes the setting.  Enabled is the configured
+    state; a toggle still waiting for a reboot is not distinguished
+    from the running state, which is why a failed bind also shows
+    the guidance as a possibility.
+    """
+    read = reader or _read_hvci_enabled_value
+    try:
+        value = read()
+    except Exception:
+        return None
+    if value is None:
+        return None
+    return bool(value)
 
 
 MANUAL_FALLBACK_JA = """\

@@ -166,6 +166,40 @@ class WindowsTests(unittest.TestCase):
         self.assertNotIn("testsigning", flat)
         self.assertNotIn("bcdedit", flat)
 
+    def test_memory_integrity_detection(self):
+        check = windows_drivers.memory_integrity_enabled
+        self.assertIs(check(reader=lambda: 1), True)
+        self.assertIs(check(reader=lambda: 0), False)
+        self.assertIsNone(check(reader=lambda: None))
+
+        def boom():
+            raise OSError("no registry")
+        self.assertIsNone(check(reader=boom))
+        # Off Windows (the test host) the real reader is unknown
+        # and must not raise.
+        if not sys.platform.startswith("win"):
+            self.assertIsNone(check())
+
+    def test_hvci_guidance_content(self):
+        text = windows_drivers.HVCI_GUIDANCE_JA
+        for part in ("メモリ整合性", "usb2ser.sys",
+                     "Windowsセキュリティ", "デバイスセキュリティ",
+                     "コア分離", "オフ", "再起動",
+                     "セキュリティが下がります", "必ずオンに戻し",
+                     "Linux版"):
+            self.assertIn(part, text)
+        self.assertIn("可能性", windows_drivers.HVCI_POSSIBILITY_JA)
+        self.assertIn(text, windows_drivers.HVCI_POSSIBILITY_JA)
+
+    def test_never_disables_memory_integrity(self):
+        # Detection + guidance only: no registry writes, no
+        # boot-config weakening anywhere in the module.
+        src = Path(windows_drivers.__file__).read_text(
+            encoding="utf-8")
+        for forbidden in ("SetValueEx", "CreateKey", "DeleteValue",
+                          "bcdedit", "testsigning"):
+            self.assertNotIn(forbidden, src)
+
 
 class LinuxTests(unittest.TestCase):
     def test_rules_content(self):
