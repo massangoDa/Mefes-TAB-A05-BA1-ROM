@@ -241,7 +241,7 @@ class InstallDriversCliTest(unittest.TestCase):
     def test_admin_runs_plan_with_force_bind(self):
         ran = []
 
-        def runner(argv, capture_output=True, text=True):
+        def runner(argv, **kw):
             ran.append(argv)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
@@ -262,7 +262,7 @@ class InstallDriversCliTest(unittest.TestCase):
         rc = gui.cli_install_drivers(
             self.args(), os_name="windows", is_admin=lambda: True,
             fetch=lambda cache: None,
-            runner=lambda argv, capture_output=True, text=True:
+            runner=lambda argv, **kw:
                 subprocess.CompletedProcess(argv, 0, "", ""),
             force_bind=lambda hid, inf: (True, 0),
             out=out.append, cache_dir=Path("/tmp/cache"),
@@ -282,7 +282,7 @@ class InstallDriversCliTest(unittest.TestCase):
         rc = gui.cli_install_drivers(
             self.args(), os_name="windows", is_admin=lambda: True,
             fetch=lambda cache: None,
-            runner=lambda argv, capture_output=True, text=True:
+            runner=lambda argv, **kw:
                 subprocess.CompletedProcess(argv, 0, "", ""),
             force_bind=lambda hid, inf: (False, 0xE000020B),
             out=out.append, cache_dir=Path("/tmp/cache"),
@@ -298,7 +298,7 @@ class InstallDriversCliTest(unittest.TestCase):
         rc = gui.cli_install_drivers(
             self.args(), os_name="windows", is_admin=lambda: True,
             fetch=lambda cache: None,
-            runner=lambda argv, capture_output=True, text=True:
+            runner=lambda argv, **kw:
                 subprocess.CompletedProcess(argv, 0, "", ""),
             force_bind=lambda hid, inf: (False, 0xE000020B),
             out=out.append, cache_dir=Path("/tmp/cache"))
@@ -497,6 +497,16 @@ class DeviceImageExtractTest(unittest.TestCase):
             def wait(self):
                 return self._rc
 
+            @property
+            def returncode(self):
+                return self._rc
+
+            def communicate(self, timeout=None):
+                return self.stdout.read(), self.stderr.read()
+
+            def kill(self):
+                pass
+
         def fake_popen(cmd, **kw):
             calls.append(cmd[-1])
             if cmd[-1].startswith("su -c"):
@@ -509,8 +519,8 @@ class DeviceImageExtractTest(unittest.TestCase):
                 "adb", self._img(data), Path(td), serial="S1",
                 popen=fake_popen)
             self.assertEqual(path.read_bytes(), data)
-        self.assertEqual(len(calls), 2)
-        self.assertIn("su -c", calls[1])
+        self.assertEqual(len(calls), 3)
+        self.assertIn("su -c", calls[2])
 
     def test_ensure_extracts_when_missing_then_resolves(self):
         import hashlib
@@ -526,6 +536,14 @@ class DeviceImageExtractTest(unittest.TestCase):
 
             def wait(self):
                 return 0
+
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return self.stdout.read(), self.stderr.read()
+
+            def kill(self):
+                pass
 
         with tempfile.TemporaryDirectory() as td:
             base, cache = Path(td) / "base", Path(td) / "cache"
@@ -604,6 +622,16 @@ class RecoveryExtractFlowTest(unittest.TestCase):
             def wait(self):
                 return self._rc
 
+            @property
+            def returncode(self):
+                return self._rc
+
+            def communicate(self, timeout=None):
+                return self.stdout.read(), self.stderr.read()
+
+            def kill(self):
+                pass
+
         def popen(cmd, **kw):
             shell = cmd[-1]
             if shell.startswith("su -c"):
@@ -656,37 +684,15 @@ class RecoveryExtractFlowTest(unittest.TestCase):
             self.assertEqual(set(got), {"vendor", "vbmeta"})
         self.assertFalse(any("reboot" in " ".join(c) for c in cmds))
 
-    def test_adb_visible_auto_poweroff_preloader_no_su(self):
-        # adb sees a Mefes device: still power off automatically
-        # and take the no-Magisk preloader path.
+    def test_adb_visible_reboots_recovery_no_preloader_no_su(self):
+        # adb already authorized (stock): reboot straight into
+        # recovery.  No button combo, no auto power-off, no
+        # preloader/VCOM path, no su.
         imgs = self._imgs()
         manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
         state, cmds, runner, popen = self._harness(su_ok=True)
-        state["mode"] = "recovery"
-        fb_state = {"in_fastboot": False}
         sent = []
         su_calls = []
-
-        class R:
-            def __init__(self, stdout="", rc=0):
-                self.stdout, self.stderr, self.returncode = stdout, "", rc
-
-        def runner2(cmd, timeout=15):
-            if cmd[0] == "fastboot":
-                cmds.append(cmd)
-                if cmd[1:] == ["devices"]:
-                    return R("S1\tfastboot\n" if fb_state["in_fastboot"]
-                             else "")
-                return R()
-            if cmd[-2:] == ["reboot", "-p"]:
-                cmds.append(cmd)
-                return R()
-            return runner(cmd)
-
-        def popen2(cmd, **kw):
-            if cmd[-1].startswith("su -c"):
-                su_calls.append(cmd)
-            return popen(cmd, **kw)
 
         class FakeBootseq:
             @staticmethod
@@ -696,8 +702,12 @@ class RecoveryExtractFlowTest(unittest.TestCase):
             @staticmethod
             def send_fastboot(port):
                 sent.append(port)
-                fb_state["in_fastboot"] = True
                 return True
+
+        def popen2(cmd, **kw):
+            if cmd[-1].startswith("su -c"):
+                su_calls.append(cmd)
+            return popen(cmd, **kw)
 
         statuses = []
         with tempfile.TemporaryDirectory() as td:
@@ -706,28 +716,60 @@ class RecoveryExtractFlowTest(unittest.TestCase):
             got = core.ensure_device_images(
                 manifest, imgs, base, cache, adb="adb", serial="S1",
                 fastboot="fastboot", device_mode="adb",
-                mefes_version="3.3", status=statuses.append,
-                popen=popen2, runner=runner2, sleep=lambda s: None,
+                mefes_version="", status=statuses.append,
+                popen=popen2, runner=runner, sleep=lambda s: None,
                 bootseq_mod=FakeBootseq)
             self.assertEqual(set(got), {"vendor", "vbmeta"})
         flat = [" ".join(c) for c in cmds]
-        self.assertTrue(any(c.endswith("reboot -p") for c in flat))
-        self.assertTrue(sent)
+        self.assertTrue(any(c.endswith("reboot recovery") for c in flat))
+        self.assertFalse(any(c.endswith("reboot -p") for c in flat))
+        self.assertFalse(any(c.startswith("fastboot") for c in flat))
+        self.assertFalse(sent)
         self.assertFalse(su_calls)
-        self.assertIn("端末の電源を切ります…", statuses)
-        # USB left plugged in catches the shutdown preloader
-        # window, so no replug prompt when fastboot comes quickly.
-        self.assertIn("そのまま待ってください…", statuses)
-        self.assertNotIn("電池の画面のままなら、USBを抜き差ししてください…", statuses)
         self.assertIn("recoveryに飛ばします…", statuses)
+        self.assertNotIn(core.RECOVERY_GUIDE_JA, statuses)
+        self.assertFalse(any("電源を切ります" in x for x in statuses))
 
-    def test_auto_poweroff_replug_prompt_only_after_wait(self):
-        # If fastboot does not appear during shutdown, only then
-        # ask for a replug (after the 45 s grace period).
+    def test_mefes_su_failure_reboots_recovery_not_poweroff(self):
+        # Mefes su denied: fall through to adb reboot recovery,
+        # still not the power-off preloader path.
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness(su_ok=False)
+        sent = []
+
+        class FakeBootseq:
+            @staticmethod
+            def find_preloader_ports(runner=None):
+                return ["/dev/ttyACM0"]
+
+            @staticmethod
+            def send_fastboot(port):
+                sent.append(port)
+                return True
+
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb", serial="S1",
+                fastboot="fastboot", device_mode="adb",
+                mefes_version="3.3", popen=popen, runner=runner,
+                sleep=lambda s: None, bootseq_mod=FakeBootseq)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        flat = [" ".join(c) for c in cmds]
+        self.assertTrue(any(c.endswith("reboot recovery") for c in flat))
+        self.assertFalse(any(c.endswith("reboot -p") for c in flat))
+        self.assertFalse(sent)
+
+    def test_fallback_replug_prompt_only_after_wait(self):
+        # Manual recovery never appears -> preloader fallback.
+        # If fastboot does not appear there either, only then ask
+        # for a replug (after the 45 s grace period).
         imgs = self._imgs()
         manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
         state, cmds, runner, popen = self._harness(su_ok=True)
-        state["mode"] = "recovery"
+        state["mode"] = "unauthorized"
         fb_state = {"in_fastboot": False, "sends": 0}
 
         class R:
@@ -740,9 +782,8 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 if cmd[1:] == ["devices"]:
                     return R("S1\tfastboot\n" if fb_state["in_fastboot"]
                              else "")
-                return R()
-            if cmd[-2:] == ["reboot", "-p"]:
-                cmds.append(cmd)
+                if cmd[-2:] == ["oem", "reboot-recovery"]:
+                    state["mode"] = "recovery"
                 return R()
             return runner(cmd)
 
@@ -768,21 +809,169 @@ class RecoveryExtractFlowTest(unittest.TestCase):
             base, cache = Path(td) / "base", Path(td) / "cache"
             base.mkdir()
             got = core.ensure_device_images(
-                manifest, imgs, base, cache, adb="adb", serial="S1",
-                fastboot="fastboot", device_mode="adb",
-                mefes_version="3.3", status=statuses.append,
+                manifest, imgs, base, cache, adb="adb",
+                fastboot="fastboot", device_mode="none",
+                status=statuses.append,
                 popen=popen, runner=runner2,
                 sleep=lambda s: clock.__setitem__(0, clock[0] + s),
-                bootseq_mod=FakeBootseq)
+                bootseq_mod=FakeBootseq, recovery_wait=4)
             self.assertEqual(set(got), {"vendor", "vbmeta"})
         finally:
             core.time.monotonic = real_monotonic
-        self.assertLess(statuses.index("そのまま待ってください…"),
-                        statuses.index("電池の画面のままなら、USBを抜き差ししてください…"))
-        self.assertLess(statuses.index("電池の画面のままなら、USBを抜き差ししてください…"),
+        fallback = ("recoveryが見えませんでした。別の方法で試します。"
+                    "端末の電源を切って、USBをつないでください…")
+        replug = "電池の画面のままなら、USBを抜き差ししてください…"
+        self.assertEqual(statuses[0], core.RECOVERY_GUIDE_JA)
+        self.assertLess(statuses.index(core.RECOVERY_GUIDE_JA),
+                        statuses.index(fallback))
+        self.assertLess(statuses.index(fallback),
+                        statuses.index(replug))
+        self.assertLess(statuses.index(replug),
                         statuses.index("recoveryに飛ばします…"))
-        self.assertEqual(
-            statuses.count("電池の画面のままなら、USBを抜き差ししてください…"), 1)
+        self.assertEqual(statuses.count(replug), 1)
+
+    def test_manual_recovery_guide_then_extracts(self):
+        # Stock, no USB debugging: home+power guide on screen,
+        # poll adb devices until state=recovery, extract there,
+        # clear BCB, reboot back.  No preloader, no driver, no
+        # HVCI text anywhere on this path.
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness()
+        state["mode"] = "unauthorized"
+        polls = [0]
+        sent = []
+        install_calls = []
+
+        def runner2(cmd, timeout=15):
+            if cmd[1:] == ["devices"]:
+                polls[0] += 1
+                if polls[0] >= 4:  # user finished the combo
+                    state["mode"] = "recovery"
+            return runner(cmd)
+
+        class FakeBootseq:
+            @staticmethod
+            def find_preloader_ports(runner=None):
+                return ["/dev/ttyACM0"]
+
+            @staticmethod
+            def send_fastboot(port):
+                sent.append(port)
+                return True
+
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb",
+                fastboot="fastboot", device_mode="none",
+                status=statuses.append, popen=popen, runner=runner2,
+                sleep=lambda s: None, bootseq_mod=FakeBootseq,
+                install_drivers=lambda: install_calls.append(True),
+                driver_failure_hint=(
+                    windows_drivers.HVCI_POSSIBILITY_JA))
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        self.assertEqual(statuses[0], core.RECOVERY_GUIDE_JA)
+        guide = statuses[0]
+        for text in ("電源＋ホームを長押し", "ロゴが出たら電源だけ離す",
+                     "システム復旧モードに入ります",
+                     "工場出荷状態に戻しますか？",
+                     "「はい」を選ばず", "電源ボタンも押さず",
+                     "そのまま待ってください"):
+            self.assertIn(text, guide)
+        self.assertFalse(any("HVCI" in x or "メモリ整合性" in x
+                             for x in statuses))
+        self.assertFalse(sent)
+        self.assertFalse(install_calls)
+        flat = [" ".join(c) for c in cmds]
+        self.assertFalse(any(c.startswith("fastboot") for c in flat))
+        self.assertFalse(any("erase" in c for c in flat))
+        self.assertTrue(any("bs=2048" in c and "count=1" in c
+                            for c in flat))  # BCB head only
+        self.assertFalse(state["bcb_dirty"])
+        self.assertTrue(flat[-1].endswith(" reboot"))
+        self.assertTrue(any("通常起動へ戻" in x for x in statuses))
+
+    def test_already_in_recovery_no_guide(self):
+        # Verify pressed while already in recovery: extract at
+        # once, never show the button-combo guide.
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness()
+        state["mode"] = "recovery"
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb",
+                fastboot="fastboot", device_mode="none",
+                status=statuses.append, popen=popen, runner=runner,
+                sleep=lambda s: None)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        self.assertNotIn(core.RECOVERY_GUIDE_JA, statuses)
+        self.assertFalse(state["bcb_dirty"])
+
+    def test_manual_recovery_timeout_no_fastboot_says_retry(self):
+        # No recovery adb and no fastboot to fall back to: the
+        # error says to retry the on-screen steps.
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness()
+        state["mode"] = "unauthorized"
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            with self.assertRaises(ValueError) as ctx:
+                core.ensure_device_images(
+                    manifest, imgs, base, cache, adb="adb",
+                    device_mode="none", status=statuses.append,
+                    popen=popen, runner=runner,
+                    sleep=lambda s: None, recovery_wait=4)
+        self.assertEqual(statuses, [core.RECOVERY_GUIDE_JA])
+        self.assertIn("recoveryに入りませんでした", str(ctx.exception))
+        self.assertIn("ファイルを確認する", str(ctx.exception))
+
+    def test_manual_recovery_extract_failure_still_reboots(self):
+        # Extraction fails in recovery: BCB is still cleared and
+        # the device is sent back to Android, never left there.
+        import io
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness()
+        state["mode"] = "recovery"
+
+        class Proc:
+            returncode = 1
+
+            def communicate(self, timeout=None):
+                return b"", b"denied"
+
+            def wait(self):
+                return 1
+
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            # Chunk retries sleep for real in extract; skip that.
+            real_sleep = core.time.sleep
+            core.time.sleep = lambda s: None
+            try:
+                with self.assertRaises(ValueError) as ctx:
+                    core.ensure_device_images(
+                        manifest, imgs, base, cache, adb="adb",
+                        fastboot="fastboot", device_mode="none",
+                        popen=lambda cmd, **kw: Proc(), runner=runner,
+                        sleep=lambda s: None)
+            finally:
+                core.time.sleep = real_sleep
+        self.assertIn("転送が途中で切れました", str(ctx.exception))
+        self.assertFalse(state["bcb_dirty"])
+        flat = [" ".join(c) for c in cmds]
+        self.assertTrue(any(c.endswith(" reboot") for c in flat))
 
     def test_no_device_says_next_action_on_screen(self):
         imgs = self._imgs()
@@ -795,12 +984,13 @@ class RecoveryExtractFlowTest(unittest.TestCase):
         self.assertIn("ファイルを確認する", str(ctx.exception))
 
     def test_no_usb_debug_bootseq_fastboot_then_recovery(self):
-        # Stock, no USB debugging: power-off + USB, preloader bootseq
-        # FASTBOOT, oem reboot-recovery, extract, back to Android.
+        # Stock, no USB debugging, manual recovery never appears:
+        # guide first, then preloader bootseq FASTBOOT fallback,
+        # oem reboot-recovery, extract, back to Android.
         imgs = self._imgs()
         manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
         state, cmds, runner, popen = self._harness()
-        state["mode"] = "recovery"
+        state["mode"] = "unauthorized"
         fb_state = {"in_fastboot": False}
         sent = []
 
@@ -815,6 +1005,7 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                     return R("S1\tfastboot\n" if fb_state["in_fastboot"]
                              else "")
                 if cmd[-2:] == ["oem", "reboot-recovery"]:
+                    state["mode"] = "recovery"
                     return R("OKAY\n")
                 return R()
             return runner(cmd)
@@ -838,21 +1029,26 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 manifest, imgs, base, cache, adb="adb",
                 fastboot="fastboot", device_mode="none",
                 status=statuses.append, popen=popen, runner=runner2,
-                sleep=lambda s: None, bootseq_mod=FakeBootseq)
+                sleep=lambda s: core.time.sleep(0.01),
+                bootseq_mod=FakeBootseq, recovery_wait=4)
             self.assertEqual(set(got), {"vendor", "vbmeta"})
         self.assertTrue(sent)
         flat = [" ".join(c) for c in cmds]
         self.assertTrue(any("oem reboot-recovery" in c for c in flat))
         self.assertFalse(any("erase" in c for c in flat))
-        self.assertIn("端末の電源を切って、USBをつないでください…",
+        self.assertEqual(statuses[0], core.RECOVERY_GUIDE_JA)
+        self.assertIn("recoveryが見えませんでした。別の方法で試します。"
+                      "端末の電源を切って、USBをつないでください…",
                       statuses)
         self.assertIn("recoveryに飛ばします…", statuses)
+        self.assertFalse(any("HVCI" in x or "メモリ整合性" in x
+                             for x in statuses))
 
     def _driver_harness(self, install_result):
         imgs = self._imgs()
         manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
         state, cmds, runner, popen = self._harness()
-        state["mode"] = "recovery"
+        state["mode"] = "unauthorized"
         fb_state = {"in_fastboot": False, "driver": False}
         install_calls = []
 
@@ -866,6 +1062,8 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 if cmd[1:] == ["devices"]:
                     return R("S1\tfastboot\n" if fb_state["in_fastboot"]
                              else "")
+                if cmd[-2:] == ["oem", "reboot-recovery"]:
+                    state["mode"] = "recovery"
                 return R()
             return runner(cmd)
 
@@ -905,10 +1103,14 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 manifest, imgs, base, cache, adb="adb",
                 fastboot="fastboot", device_mode="none",
                 status=statuses.append, popen=popen, runner=runner2,
-                sleep=lambda s: None, bootseq_mod=FakeBootseq,
-                install_drivers=install_drivers)
+                sleep=lambda s: core.time.sleep(0.01),
+                bootseq_mod=FakeBootseq,
+                install_drivers=install_drivers, recovery_wait=4)
             self.assertEqual(set(got), {"vendor", "vbmeta"})
         self.assertEqual(len(install_calls), 1)
+        # Manual recovery guide came first; driver work is only
+        # the fallback after it timed out.
+        self.assertEqual(statuses[0], core.RECOVERY_GUIDE_JA)
         self.assertTrue(any("ドライバを導入しています" in s
                             for s in statuses))
         self.assertTrue(any("USBを抜き差ししてください" in s
@@ -928,7 +1130,7 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                     fastboot="fastboot", device_mode="none",
                     popen=popen, runner=runner2,
                     sleep=lambda s: None, bootseq_mod=FakeBootseq,
-                    install_drivers=install_drivers)
+                    install_drivers=install_drivers, recovery_wait=4)
         self.assertEqual(len(install_calls), 1)
         self.assertIn("管理者権限の許可", str(ctx.exception))
         self.assertIn("ファイルを確認する", str(ctx.exception))
@@ -939,6 +1141,7 @@ class RecoveryExtractFlowTest(unittest.TestCase):
         # possibility guidance, not end at "could not install".
         (imgs, manifest, cmds, runner2, popen, FakeBootseq,
          install_drivers, install_calls) = self._driver_harness(False)
+        statuses = []
         with tempfile.TemporaryDirectory() as td:
             base, cache = Path(td) / "base", Path(td) / "cache"
             base.mkdir()
@@ -946,11 +1149,17 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 core.ensure_device_images(
                     manifest, imgs, base, cache, adb="adb",
                     fastboot="fastboot", device_mode="none",
+                    status=statuses.append,
                     popen=popen, runner=runner2,
                     sleep=lambda s: None, bootseq_mod=FakeBootseq,
-                    install_drivers=install_drivers,
+                    install_drivers=install_drivers, recovery_wait=4,
                     driver_failure_hint=(
                         windows_drivers.HVCI_POSSIBILITY_JA))
+        # HVCI guidance appears only in the fallback failure,
+        # never during the manual-recovery guide.
+        self.assertEqual(statuses[0], core.RECOVERY_GUIDE_JA)
+        self.assertFalse(any("HVCI" in x or "メモリ整合性" in x
+                             for x in statuses))
         self.assertIn("メモリ整合性（HVCI）が原因の可能性",
                       str(ctx.exception))
         self.assertIn("必ずオンに戻し", str(ctx.exception))
@@ -973,7 +1182,7 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                     fastboot="fastboot", device_mode="none",
                     popen=popen, runner=runner2,
                     sleep=lambda s: None, bootseq_mod=FakeBootseq,
-                    install_drivers=install_drivers,
+                    install_drivers=install_drivers, recovery_wait=4,
                     driver_failure_hint=(
                         windows_drivers.HVCI_POSSIBILITY_JA))
         self.assertEqual(str(ctx.exception),
@@ -997,6 +1206,16 @@ class ChunkedExtractTest(unittest.TestCase):
 
             def wait(self):
                 return rc
+
+            @property
+            def returncode(self):
+                return rc
+
+            def communicate(self, timeout=None):
+                return self.stdout.read(), self.stderr.read()
+
+            def kill(self):
+                pass
         return Proc()
 
     def test_short_chunk_is_refetched(self):
@@ -1109,6 +1328,8 @@ class BootseqWindowsTest(unittest.TestCase):
                 return False
 
         def open_key(parent, path):
+            if "SERIALCOMM" in path:
+                return Key(path)
             if "Device Parameters" in path:
                 inst = path.split("\\")[0]
                 if instances.get(inst) is None:
@@ -1128,8 +1349,15 @@ class BootseqWindowsTest(unittest.TestCase):
             inst = key.path.split("\\")[0]
             return instances[inst], 1
 
+        def enum_value(key, i):
+            ports = [v for v in instances.values() if v]
+            if i >= len(ports):
+                raise OSError("end")
+            return f"\\Device\\Serial{i}", ports[i], 1
+
         mod.OpenKey, mod.EnumKey, mod.QueryValueEx = (
             open_key, enum_key, query)
+        mod.EnumValue = enum_value
         return mod
 
     def test_windows_ports_from_registry(self):
@@ -1163,3 +1391,38 @@ class BootseqWindowsTest(unittest.TestCase):
                 del sys.modules["winreg"]
             else:
                 sys.modules["winreg"] = old
+
+
+class AuditRegressionTest(unittest.TestCase):
+    """2027-01-01 audit: same-class mistakes must not return."""
+
+    def test_parse_devices_skips_error_lines(self):
+        self.assertEqual(
+            core.parse_fastboot_devices(
+                "fastboot: error: no devices\nABC\tfastboot\n"),
+            ["ABC"])
+        self.assertEqual(
+            core.parse_adb_devices(
+                "List of devices attached\n"
+                "* daemon started successfully\nABC\tdevice\n"),
+            [("ABC", "device")])
+
+    def test_log_filter_keeps_guidance(self):
+        lines = gui.display_log_lines(
+            "  ケーブルを確認して、もう一度実行してください。\n"
+            "  Sending 'system' (100 KB)\n")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("ケーブル", lines[0])
+
+    def test_driver_disappearance_is_not_success(self):
+        ok = gui.run_windows_driver_install(
+            log=lambda m: None, offer=lambda: True,
+            hvci_check=lambda: False, find_ports=lambda: [],
+            without_driver=lambda: False, wait=lambda: None)
+        self.assertFalse(ok)
+
+    def test_sha_cache_key_includes_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = Path(td) / "a.bin"; b = Path(td) / "b.bin"
+            a.write_bytes(b"x" * 16); b.write_bytes(b"y" * 16)
+            self.assertNotEqual(core.sha256_file(a), core.sha256_file(b))

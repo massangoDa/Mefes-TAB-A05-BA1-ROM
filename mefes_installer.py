@@ -57,7 +57,7 @@ def confirm_dialog_text(first, wipe, root):
 # the window.  Failures and step progress always stay.  The full
 # log is still written to the log file by installer_core.
 _LOG_DROP_PREFIXES = (
-    "$ ", "(dry-run", "(案内)", "[log] 保存しました",
+    "$ ", "(dry-run", "(案内)",
     "[tools] adb/fastbootを確認しています",
     "[device] 実行直前に再確認:",
     "Sending ", "Writing ", "Resizing ", "Checking ",
@@ -89,7 +89,9 @@ def display_log_lines(text):
             continue
         if line[:1] in (" ", "\t") and not any(
                 word in stripped
-                for word in ("失敗", "エラー", "起動完了", "中止")):
+                for word in ("失敗", "エラー", "起動完了", "中止",
+                             "ください", "確認して", "選んで",
+                             "アンロック", "再試行", "ケーブル")):
             continue
         kept.append(line.rstrip())
     return kept
@@ -256,9 +258,9 @@ def run_windows_driver_install(log, offer=None, hvci_check=None,
     for _ in range(60):
         if find_ports():
             return True
-        if not without_driver():
-            return True
         wait()
+    # Instance disappearing only means the 3s window ended; that is
+    # not proof the driver bound.  Caller surfaces replug guidance.
     return False
 
 
@@ -300,6 +302,20 @@ def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
     """
     os_name = os_name or platform_support.detect_os()
     cache = cache_dir or artifacts.cache_dir_for("windows")
+    if out is print:
+        _orig_out = out
+        def out(message, _orig=_orig_out):
+            try:
+                _orig(message)
+            except Exception:
+                pass
+            try:
+                cache.mkdir(parents=True, exist_ok=True)
+                with open(cache / "driver-install.log", "a",
+                          encoding="utf-8") as fh:
+                    fh.write(str(message) + "\n")
+            except OSError:
+                pass
     plan = windows_drivers.driver_install_plan(cache)
     if _hvci_on(hvci_check):
         # Before installing: staging succeeds under HVCI but
@@ -345,12 +361,16 @@ def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
             if not ok:
                 failures.append(step.title)
             continue
-        result = run(step.argv, capture_output=True, text=True)
+        result = run(step.argv, capture_output=True, text=True,
+                     encoding="cp932", errors="replace", timeout=180)
         out(f"  rc={result.returncode}")
-        if result.returncode != 0:
+        for stream in (getattr(result, "stdout", ""),
+                       getattr(result, "stderr", "")):
+            if stream and stream.strip():
+                out("  " + stream.strip())
+        # 3010 = success, reboot required.
+        if result.returncode not in (0, 3010):
             failures.append(step.title)
-            if getattr(result, "stderr", ""):
-                out(f"  {result.stderr.strip()}")
     if failures:
         out("一部失敗しました: " + ", ".join(failures))
         out(windows_drivers.MANUAL_FALLBACK_JA)
@@ -478,13 +498,19 @@ def run_gui(args) -> int:
             self.cancelled = threading.Event()
 
         def run(self):
-            ok = core.execute_plan(
-                self.steps, dry_run=False,
-                should_cancel=self.cancelled.is_set,
-                on_event=lambda e: self.event.emit(e),
-                context=self.context,
-            )
-            self.finished.emit(ok)
+            ok = False
+            try:
+                ok = core.execute_plan(
+                    self.steps, dry_run=False,
+                    should_cancel=self.cancelled.is_set,
+                    on_event=lambda e: self.event.emit(e),
+                    context=self.context,
+                )
+            except Exception as exc:
+                self.event.emit(core.ExecEvent(
+                    "error", f"予期しないエラー: {exc}"))
+            finally:
+                self.finished.emit(ok)
 
     class UnlockWizard(QDialog):
         """Step-by-step unlock assist.
@@ -792,6 +818,7 @@ def run_gui(args) -> int:
             self._detect_signature = None
             self._auto_tools_failed = False
             self._data_before_first = True
+            self._profile_was_first = False
 
             root = QWidget()
             # Left: main flow. Right: options panel, always shown
@@ -1111,10 +1138,17 @@ def run_gui(args) -> int:
         def _set_busy(self, busy):
             # 書き込み中は設定変更や手動検出をさせない。
             for w in (self.options_panel, self.detect_btn,
-                      self.verify_btn):
+                      self.verify_btn, self.plan_btn, self.unlock_btn):
                 w.setEnabled(not busy)
 
         def closeEvent(self, event):
+            if getattr(self, "verifying", False):
+                QMessageBox.warning(
+                    self, "確認中です",
+                    "端末からファイルを取り出している間は閉じられません。"
+                    "\n終わるまで待ってください。")
+                event.ignore()
+                return
             if self.thread is not None and self.thread.isRunning():
                 QMessageBox.warning(
                     self, "書き込み中です", DO_NOT_TOUCH_TEXT
@@ -1301,6 +1335,7 @@ def run_gui(args) -> int:
 
         def _auto_detect_tick(self):
             if (self._detect_busy or self._auto_tools_failed
+                    or getattr(self, "verifying", False)
                     or self.device.model_ok
                     or (self.thread is not None
                         and self.thread.isRunning())
@@ -1387,10 +1422,14 @@ def run_gui(args) -> int:
             if self.verifying:
                 return
             self.verifying = True
+            self._detect_timer.stop()
+            for w in (self.detect_btn, self.unlock_btn, self.plan_btn,
+                      self.options_panel):
+                w.setEnabled(False)
             self._verify_status_text = ""
             self.verified = False
             self.verify_btn.setEnabled(False)
-            self.pkg_label.setText("確認しています… 0%")
+            self._set_pkg_text("確認しています… 0%")
             self.pkg_progress.setRange(0, 100)
             self.pkg_progress.setValue(0)
             self.pkg_progress.setVisible(True)
@@ -1448,9 +1487,10 @@ def run_gui(args) -> int:
                               if i.source != "device"]
 
                 def device_group():
-                    # vendor/vbmetaは配布しない。無ければ端末を
-                    # recoveryへ自動で再起動して取り出す（初回
-                    # インストールの本線）。進捗は画面に出す。
+                    # vendor/vbmetaは配布しない。無ければrecoveryで
+                    # 取り出す（adb接続中は自動再起動、未接続の純正は
+                    # ホーム＋電源の案内を画面に出して待つ）。進捗と
+                    # 案内は画面に出す。
                     try:
                         got = core.ensure_device_images(
                             manifest, device_imgs, base_dir, cache,
@@ -1466,7 +1506,7 @@ def run_gui(args) -> int:
                                 if self.os_name == "windows"
                                 else ""))
                         return got, None
-                    except (FileNotFoundError, ValueError) as exc:
+                    except Exception as exc:
                         return {}, str(exc)
                     finally:
                         # 抽出が終わったら状態表示を解除し、残りの
@@ -1480,7 +1520,7 @@ def run_gui(args) -> int:
                         return img.partition, core.resolve_image(
                             manifest, img, base_dir, cache, fetch=True,
                             progress=progress), None
-                    except (FileNotFoundError, ValueError) as exc:
+                    except Exception as exc:
                         return img.partition, None, str(exc)
                     finally:
                         fractions[img.partition] = 1.0
@@ -1510,11 +1550,28 @@ def run_gui(args) -> int:
 
             threading.Thread(target=work, daemon=True).start()
 
+        def _set_pkg_text(self, text):
+            # Long guidance (recovery button combo, HVCI error)
+            # must not clip: a word-wrapped QLabel squeezed by
+            # the layout overlaps / hides its own lines, so pin
+            # the minimum height to the wrapped text height and
+            # grow the window to fit it.
+            self.pkg_label.setText(text)
+            width = max(self.pkg_label.width(), 430)
+            rect = self.pkg_label.fontMetrics().boundingRect(
+                0, 0, width, 10000, Qt.TextWordWrap, text)
+            need = max(30, rect.height() + 2)
+            if need != self.pkg_label.minimumHeight():
+                self.pkg_label.setMinimumHeight(need)
+                hint = self.sizeHint().height()
+                if hint > self.height():
+                    self.resize(self.width(), min(hint, 920))
+
         def _on_verify_status(self, message):
             # 取り出しの進捗はログではなく画面に出す。並列の
             # system取得の％表示に上書きされないよう保持する。
             self._verify_status_text = str(message)
-            self.pkg_label.setText(self._verify_status_text)
+            self._set_pkg_text(self._verify_status_text)
 
         def _on_verify_progress(self, event):
             pct, partition, phase = event
@@ -1522,18 +1579,21 @@ def run_gui(args) -> int:
             if getattr(self, "_verify_status_text", ""):
                 # 状態表示を優先し、％は付けない（バーで分かる）。
                 # 「…61%」のような表示は意味が取れない。
-                self.pkg_label.setText(self._verify_status_text)
+                self._set_pkg_text(self._verify_status_text)
             elif partition:
-                self.pkg_label.setText(
+                self._set_pkg_text(
                     f"確認しています… {pct}%（{partition}を{phase}中）")
             else:
-                self.pkg_label.setText(f"確認しています… {pct}%")
+                self._set_pkg_text(f"確認しています… {pct}%")
 
         def _on_verified(self, outcome):
             problems, results = outcome
             self._verify_status_text = ""
             self.verifying = False
             self.verify_btn.setEnabled(True)
+            for w in (self.detect_btn, self.unlock_btn, self.plan_btn,
+                      self.options_panel):
+                w.setEnabled(True)
             self.pkg_progress.setVisible(False)
             for problem in problems:
                 self.append_log(f"[verify] {problem}")
@@ -1542,12 +1602,13 @@ def run_gui(args) -> int:
             for r in results:
                 self.append_log(f"[verify] {r.partition}: {r.detail} ({r.path.name})")
             if self.verified:
-                self.pkg_label.setText("✓ ファイルを確認しました")
+                self._set_pkg_text("✓ ファイルを確認しました")
             elif problems:
                 # 次に何をすればいいかを画面に出す。ログ送りにしない。
-                self.pkg_label.setText("✕ " + problems[0])
+                self._set_pkg_text(
+                    "✕ " + "\n✕ ".join(problems))
             else:
-                self.pkg_label.setText(
+                self._set_pkg_text(
                     "✕ まだ揃っていません。もう一度「ファイルを確認"
                     "する」を押してください。")
             self.refresh_summary()
@@ -1640,11 +1701,12 @@ def run_gui(args) -> int:
             self.first_radio.setEnabled(True)
             self.update_radio.setEnabled(True)
             first = self.first_radio.isChecked()
+            transition = first != self._profile_was_first
             if first:
-                # Remember what update had chosen, so coming back
-                # restores it instead of leaving 初期化 selected
-                # under an アップデート（データ保持） label.
-                if self.keep_radio.isEnabled():
+                if transition and self.keep_radio.isEnabled():
+                    # Remember update's data choice only when actually
+                    # switching into first; re-detection must never
+                    # silently flip the user's data choice.
                     self._data_before_first = self.keep_radio.isChecked()
                 self.wipe_radio.setChecked(True)
                 self.bcb_check.setChecked(True)
@@ -1655,10 +1717,15 @@ def run_gui(args) -> int:
                 self.bcb_check.setChecked(True)
                 self.bcb_check.setEnabled(False)
                 self.keep_radio.setEnabled(True)
-                if self._data_before_first:
-                    self.keep_radio.setChecked(True)
+                if transition:
+                    if self._data_before_first:
+                        self.keep_radio.setChecked(True)
+                    else:
+                        self.wipe_radio.setChecked(True)
                 else:
-                    self.wipe_radio.setChecked(True)
+                    # Same profile: record the user's current choice.
+                    self._data_before_first = self.keep_radio.isChecked()
+            self._profile_was_first = first
             self.refresh_summary()
 
         def options(self):
@@ -1818,7 +1885,9 @@ def run_gui(args) -> int:
         def on_event(self, event):
             self.append_log(event.message)
             if event.kind == "step":
-                self.progress.setValue(event.step_index + 1)
+                # Step *starting*: do not show 100% during the last
+                # (long) step.  on_finished sets the maximum.
+                self.progress.setValue(event.step_index)
 
         def on_finished(self, ok):
             self.do_not_touch_label.setVisible(False)
@@ -1857,12 +1926,19 @@ def run_gui(args) -> int:
         def cancel(self):
             if self.worker:
                 self.worker.cancelled.set()
-                self.append_log("[cancel] 次のステップの前で中止します")
+                self.cancel_btn.setEnabled(False)
+                self.cancel_btn.setText("中止を受け付けました")
+                self.append_log("[cancel] 現在のステップが終わったら中止します")
 
     # Leave a trace if the GUI dies: faulthandler for native
     # crashes, excepthook for Python ones.
     import faulthandler, traceback
-    _crash = open(HERE / "installer-crash.log", "a", buffering=1)
+    try:
+        _crash = open(HERE / "installer-crash.log", "a", buffering=1)
+    except OSError:
+        import tempfile
+        _crash = open(Path(tempfile.gettempdir()) / "mefes-installer-crash.log",
+                      "a", buffering=1)
     faulthandler.enable(_crash)
     def _hook(exc, val, tb):
         traceback.print_exception(exc, val, tb, file=_crash)
@@ -1910,9 +1986,10 @@ def run_gui(args) -> int:
                 window.pkg_progress.setVisible(True)
                 assert window.pkg_progress.value() == 42
                 # recovery抽出の状態表示は％更新で消えない。
-                window._on_verify_status("recoveryに飛ばします…")
+                # 案内文（最長）が画面に収まることもこの画で見る。
+                window._on_verify_status(core.RECOVERY_GUIDE_JA)
                 window._on_verify_progress((55, "system", "取得"))
-                assert "recoveryに飛ばします" in window.pkg_label.text(),                     window.pkg_label.text()
+                assert "工場出荷状態" in window.pkg_label.text(),                     window.pkg_label.text()
                 window._on_verify_status("")
                 _grab("installer-smoke-verifying.png")
                 window.verifying = False

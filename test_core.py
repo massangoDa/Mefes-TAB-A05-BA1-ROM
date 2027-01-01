@@ -111,7 +111,7 @@ class BootWaitTest(unittest.TestCase):
 
     def test_wait_for_boot_clears_dirty_bcb(self):
         import subprocess as sp
-        dirty = (b"boot-recovery\x00" + b"\x00" * 2016)
+        dirty = (b"boot-recovery\x00" + b"\x00" * 2034)
         para = bytearray(129 * 1024)
         para[:2048] = dirty
         para[core.ENV_OFFSET:core.ENV_OFFSET + 6] = b"ENV_v1"

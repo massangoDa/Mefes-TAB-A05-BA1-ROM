@@ -18,7 +18,6 @@ import re
 import sys
 from pathlib import Path
 
-import hidden_process
 
 MTK_VID = "0e8d"
 PRELOADER_PIDS = ("2000", "20ff")
@@ -83,14 +82,47 @@ def _windows_preloader_instances():
     return found
 
 
-def _windows_ports(runner=None) -> list[str]:
-    """COM ports of MediaTek preloader devices (registry, fast)."""
+def _windows_present_com_ports() -> set[str]:
+    """COM ports that exist right now (SERIALCOMM is live, Enum is not).
+
+    HKLM\\...\\Enum\\USB keeps phantom instances after unplug, with
+    their PortName.  HARDWARE\\DEVICEMAP\\SERIALCOMM only lists ports
+    present now, so intersect the two.
+    """
+    import winreg
+    present = set()
     try:
-        ports = [p for p in _windows_preloader_instances() if p]
+        with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DEVICEMAP\SERIALCOMM") as key:
+            i = 0
+            while True:
+                try:
+                    _name, value, _type = winreg.EnumValue(key, i)
+                except OSError:
+                    break
+                i += 1
+                if isinstance(value, str):
+                    present.add(value.upper())
+    except OSError:
+        pass
+    return present
+
+
+def _port_sort_key(p: str):
+    m = re.search(r"\d+", p or "")
+    return int(m.group()) if m else 1 << 30
+
+
+def _windows_ports(runner=None) -> list[str]:
+    """COM ports of MediaTek preloader devices present now."""
+    try:
+        present = _windows_present_com_ports()
+        ports = [p for p in _windows_preloader_instances()
+                 if p and p.upper() in present]
     except Exception:
         ports = []
-    return sorted(set(ports),
-                  key=lambda p: int(re.search(r"\d+", p).group()))
+    return sorted(set(ports), key=_port_sort_key)
 
 
 def preloader_without_driver() -> bool:
@@ -125,7 +157,13 @@ def _send_linux(port: str, payload: bytes) -> bool:
         attrs[4] = termios.B115200
         attrs[5] = termios.B115200
         termios.tcsetattr(fd, termios.TCSANOW, attrs)
-        os.write(fd, payload)
+        view = memoryview(payload)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                return False
+            view = view[n:]
+        termios.tcdrain(fd)
         return True
     except OSError:
         return False
@@ -179,8 +217,24 @@ def _send_windows(port: str, payload: bytes) -> bool:
         dcb.ByteSize = 8
         dcb.Parity = 0
         dcb.StopBits = 0
+        dcb.fOutxCtsFlow = 0
+        dcb.fOutxDsrFlow = 0
+        dcb.fDsrSensitivity = 0
+        dcb.fOutX = 0
+        dcb.fInX = 0
+        dcb.fDtrControl = 1  # DTR_CONTROL_ENABLE
+        dcb.fRtsControl = 1  # RTS_CONTROL_ENABLE
         if not kernel32.SetCommState(handle, ctypes.byref(dcb)):
             return False
+
+        class COMMTIMEOUTS(ctypes.Structure):
+            _fields_ = [("ReadIntervalTimeout", wintypes.DWORD),
+                        ("ReadTotalTimeoutMultiplier", wintypes.DWORD),
+                        ("ReadTotalTimeoutConstant", wintypes.DWORD),
+                        ("WriteTotalTimeoutMultiplier", wintypes.DWORD),
+                        ("WriteTotalTimeoutConstant", wintypes.DWORD)]
+        timeouts = COMMTIMEOUTS(0, 0, 0, 0, 500)
+        kernel32.SetCommTimeouts(handle, ctypes.byref(timeouts))
         written = wintypes.DWORD(0)
         ok = kernel32.WriteFile(handle, payload, len(payload),
                                 ctypes.byref(written), None)

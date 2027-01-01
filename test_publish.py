@@ -106,6 +106,10 @@ class _Proc:
         self.stdout = io.BytesIO(base64.b64encode(data))
         self.stderr = io.BytesIO(err)
         self._rc = rc
+        self.returncode = rc
+
+    def communicate(self, timeout=None):
+        return self.stdout.read(), self.stderr.read()
 
     def wait(self):
         return self._rc

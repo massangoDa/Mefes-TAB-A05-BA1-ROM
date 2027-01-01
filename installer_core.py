@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import os
 import threading
 import json
 import re
@@ -71,7 +72,7 @@ class Manifest:
 
     @classmethod
     def load(cls, path: Path) -> "Manifest":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
         images = [ImageEntry(**img) for img in data["images"]]
         for img in images:
             if img.partition not in ALLOWED_PARTITIONS:
@@ -125,7 +126,7 @@ def sha256_file(path: Path, progress=None, chunk: int = 8 * 1024 * 1024) -> str:
     mtime/inode and is hashed fresh.
     """
     st = path.stat()
-    key = (st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (str(path.resolve()), st.st_ino, st.st_size, st.st_mtime_ns)
     with _SHA_CACHE_LOCK:
         cached = _SHA_CACHE.get(key)
     if cached is not None:
@@ -246,7 +247,7 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
     if _file_matches(dest, img.sha256, img.size,
                      progress=progress, partition=img.partition):
         return dest
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_suffix(dest.suffix + f".{os.getpid()}.part")
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
         try:
@@ -275,6 +276,11 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
             f"{img.partition}: {retries + 1}回試しても取得できませんでした ({last_exc})")
     if img.size and tmp.stat().st_size != img.size:
         tmp.unlink(missing_ok=True)
+        if retries > 0:
+            return download_image(manifest, img, cache_dir,
+                                  progress=progress, timeout=timeout,
+                                  retries=retries - 1, opener=opener,
+                                  sleep=sleep)
         raise ValueError(f"{img.partition}: サイズ不一致のため破棄しました")
     digest = sha256_file(
         tmp,
@@ -282,6 +288,11 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
             img.partition, t + d, t * 2, "確認")) if progress else None)
     if digest != img.sha256.lower():
         tmp.unlink(missing_ok=True)
+        if retries > 0:
+            return download_image(manifest, img, cache_dir,
+                                  progress=progress, timeout=timeout,
+                                  retries=retries - 1, opener=opener,
+                                  sleep=sleep)
         raise ValueError(f"{img.partition}: SHA-256不一致のため破棄しました ({digest})")
     tmp.replace(dest)
     return dest
@@ -707,7 +718,7 @@ def apply_vendor_patch(src: Path, dest: Path) -> Path:
         raise ValueError("vendor: パッチ後のSHA-256が一致しないため破棄しました")
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_suffix(dest.suffix + f".{os.getpid()}.part")
     tmp.write_bytes(bytes(data))
     tmp.replace(dest)
     return dest
@@ -813,7 +824,7 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
     """
     dest = extracted_image_path(img, Path(cache_dir))
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_suffix(dest.suffix + f".{os.getpid()}.part")
     popen = popen or hidden_process.popen
     mib = 1048576
     chunk_mib = 64
@@ -821,10 +832,17 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
     def fetch(shell_cmd: str, want: int) -> tuple[bytes, int, str]:
         cmd = _adb_cmd(adb, serial, "exec-out", shell_cmd)
         proc = popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        raw = proc.stdout.read() if proc.stdout else b""
-        err = (proc.stderr.read().decode("utf-8", "replace")
-               if proc.stderr else "")
-        rc = proc.wait()
+        # communicate() drains both pipes (no stderr deadlock) and a
+        # timeout keeps a hung device / ignored Magisk prompt from
+        # blocking verify forever.  64MiB over slow USB gets minutes.
+        try:
+            raw, err_b = proc.communicate(timeout=300)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raw, err_b = proc.communicate()
+            return b"", 1, "転送がタイムアウトしました"
+        err = (err_b or b"").decode("utf-8", "replace")
+        rc = proc.returncode
         try:
             data = base64.b64decode(b"".join(raw.split()), validate=True)
         except (binascii.Error, ValueError):
@@ -858,7 +876,7 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
                 want = min(chunk_mib * mib, img.size - offset)
                 count_mib = -(-want // mib)
                 got = b""
-                for _try in range(3):
+                for attempt in range(4):
                     got, rc, err = fetch(dd_cmd(offset // mib, count_mib),
                                          want)
                     if rc == 0 and len(got) == want:
@@ -866,8 +884,10 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
                     last = (f"rc={rc}, {offset + len(got)}/{img.size} bytes"
                             + (f", {err}" if err else ""))
                     got = b""
-                    if offset == 0 and rc != 0:
-                        break  # no permission: next method, no retry
+                    if offset == 0 and rc != 0 and attempt >= 1:
+                        break  # no permission: next method
+                    if attempt < 3:
+                        time.sleep(2 * (attempt + 1))
                 if len(got) != want:
                     ok = False
                     break
@@ -944,13 +964,122 @@ def _adb_state(adb, serial, runner=None):
 def _wait_adb_state_early(adb, serial, want, timeout=180, runner=None,
                           sleep=None):
     sleep = sleep or time.sleep
-    waited = 0
-    while waited <= timeout:
+    started = time.monotonic()
+    slept = 0
+    while max(time.monotonic() - started, slept) <= timeout:
         if _adb_state(adb, serial, runner=runner) in want:
             return True
         sleep(3)
-        waited += 3
+        slept += 3
     return False
+
+
+# Stock recovery entry by hand (Benesse FAQ factory-reset combo).
+# The stock recovery is an eng build (ro.debuggable=1,
+# ro.adb.secure=0, confirmed 2027-01-01): adbd starts by itself
+# and `adb root` works, so extraction needs only the Google
+# WinUSB driver on Windows -- no MediaTek VCOM driver, which
+# HVCI blocks.  The one accident point is the factory-reset
+# prompt on the device screen, hence the loud warning.
+RECOVERY_GUIDE_JA = (
+    "端末から取り出します。USBをつないだまま:\n"
+    "1. 電源を切る\n"
+    "2. 電源＋ホームを長押し\n"
+    "3. ロゴが出たら電源だけ離す（ホームは押し続ける）\n"
+    "4. 「システム復旧モードに入ります」と出たら、ホームを離して、"
+    "もう一度長押し\n"
+    "⚠【注意】「工場出荷状態に戻しますか？」が出ても、「はい」を"
+    "選ばず、電源ボタンも押さず、そのまま待ってください"
+    "（選ぶと初期化されます）")
+RECOVERY_WAIT_SECONDS = 180
+
+
+def _recovery_serial(adb, run, want_serial=""):
+    """Serial of the device adb sees in recovery state, or "".
+
+    Never guess between devices: with `want_serial` only that
+    serial counts; without it, only a single recovery device
+    counts.  Extracting from (or clearing the BCB on) another
+    device must not happen.
+    """
+    try:
+        r = run([adb, "devices"])
+        rec = [serial for serial, state
+               in parse_adb_devices(r.stdout or "")
+               if state == "recovery"]
+    except Exception:
+        return ""
+    if want_serial:
+        return want_serial if want_serial in rec else ""
+    return rec[0] if len(rec) == 1 else ""
+
+
+def _extract_in_recovery(manifest, missing, resolved, base_dir,
+                         cache_dir, adb, rec_serial, names, progress,
+                         say, popen, run):
+    """Extract in recovery, clear a dirty BCB, reboot to Android.
+
+    Does not wait for boot completion: on stock the Android side
+    may be unauthorized, so there is nothing to wait on.  The BCB
+    clear (para first 2 KiB only, never erase para) and the reboot
+    happen even when extraction fails, so the device is never
+    left sitting in recovery.
+    """
+    error = None
+    try:
+        say(f"recoveryで{names}を取り出しています…")
+        for img in missing:
+            extract_device_image(adb, img, cache_dir,
+                                 serial=rec_serial, popen=popen,
+                                 progress=progress, methods=("direct",))
+    except Exception as exc:
+        error = exc
+    say("通常起動へ戻します…")
+    try:
+        head = read_para_head(adb, rec_serial, runner=run)
+        if bcb_is_dirty(head):
+            clear_bcb(adb, rec_serial, lambda m: None, runner=run)
+    except Exception:
+        pass
+    try:
+        run(_adb_cmd(adb, rec_serial, "reboot"))
+    except Exception:
+        pass
+    if error is not None:
+        raise ValueError(_extract_failure_message(names, error))
+    for img in missing:
+        resolved[img.partition] = resolve_image(
+            manifest, img, base_dir, cache_dir, progress=progress)
+    return resolved
+
+
+def _extract_via_manual_recovery(manifest, missing, resolved, base_dir,
+                                 cache_dir, adb, names, progress, say,
+                                 popen, run, sleep,
+                                 recovery_wait=RECOVERY_WAIT_SECONDS):
+    """Guide the user into recovery by hand (home + power).
+
+    Returns the resolved dict, or None when no recovery adb
+    appeared within `recovery_wait` seconds so the caller can
+    fall back to the preloader path.  A device already in
+    recovery is used at once, without showing the guide.
+    """
+    sleep = sleep or time.sleep
+    rec_serial = _recovery_serial(adb, run)
+    if not rec_serial:
+        say(RECOVERY_GUIDE_JA)
+        started = time.monotonic()
+        slept = 0
+        while (max(time.monotonic() - started, slept)
+               < recovery_wait and not rec_serial):
+            sleep(2)
+            slept += 2
+            rec_serial = _recovery_serial(adb, run)
+    if not rec_serial:
+        return None
+    return _extract_in_recovery(
+        manifest, missing, resolved, base_dir, cache_dir, adb,
+        rec_serial, names, progress, say, popen, run)
 
 
 def _extract_via_fastboot(manifest, missing, resolved, base_dir,
@@ -1062,55 +1191,36 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
                 "を押してください。")
     say("recoveryに飛ばします…")
     try:
-        run([fastboot, "-s", fb_serial, "oem", "reboot-recovery"])
+        r = run([fastboot, "-s", fb_serial, "oem", "reboot-recovery"])
+        if getattr(r, "returncode", 0) != 0:
+            raise ValueError(
+                "recoveryへ再起動できませんでした"
+                f"(rc={r.returncode})。もう一度「ファイルを確認する」"
+                "を押してください。")
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(
             "recoveryへ再起動できませんでした。もう一度「ファイル"
             f"を確認する」を押してください。({exc})")
     # Recovery adb serial: same hardware serial, state recovery.
+    # Never extract from (or clear BCB on) another device: the
+    # recovery serial must be the fastboot serial.
     rec_serial = ""
-    waited = 0
-    while waited <= 180 and not rec_serial:
-        try:
-            r = run([adb, "devices"])
-            for serial, state in parse_adb_devices(r.stdout or ""):
-                if state == "recovery":
-                    rec_serial = serial
-        except Exception:
-            pass
+    started = time.monotonic()
+    slept = 0
+    while max(time.monotonic() - started, slept) <= 180 and not rec_serial:
+        rec_serial = _recovery_serial(adb, run, fb_serial)
         if not rec_serial:
             sleep(3)
-            waited += 3
+            slept += 3
     if not rec_serial:
         raise ValueError(
             "端末がrecoveryに入りませんでした。画面を確認して、"
             "もう一度「ファイルを確認する」を押してください。")
-    error = None
-    try:
-        say(f"recoveryで{names}を取り出しています…")
-        for img in missing:
-            extract_device_image(adb, img, cache_dir,
-                                 serial=rec_serial, popen=popen,
-                                 progress=progress, methods=("direct",))
-    except Exception as exc:
-        error = exc
-    say("通常起動へ戻します…")
-    try:
-        head = read_para_head(adb, rec_serial, runner=run)
-        if bcb_is_dirty(head):
-            clear_bcb(adb, rec_serial, lambda m: None, runner=run)
-    except Exception:
-        pass
-    try:
-        run(_adb_cmd(adb, rec_serial, "reboot"))
-    except Exception:
-        pass
-    if error is not None:
-        raise ValueError(_extract_failure_message(names, error))
-    for img in missing:
-        resolved[img.partition] = resolve_image(
-            manifest, img, base_dir, cache_dir, progress=progress)
-    return resolved
+    return _extract_in_recovery(
+        manifest, missing, resolved, base_dir, cache_dir, adb,
+        rec_serial, names, progress, say, popen, run)
 
 
 def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
@@ -1121,20 +1231,37 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
                          sleep=None, fastboot: str = "",
                          bootseq_mod=None,
                          install_drivers=None,
-                         driver_failure_hint="") -> dict[str, Path]:
+                         driver_failure_hint="",
+                         recovery_wait=RECOVERY_WAIT_SECONDS
+                         ) -> dict[str, Path]:
     """Resolve vendor/vbmeta, extracting from the device if missing.
 
-    Mainline (first install, stock, no root): reboot the connected
-    device into recovery automatically, extract there (recovery is a
-    root shell on TAB-A05-BA1, uid0/permissive confirmed 2026-12-31;
-    the root patch already extracts stock boot the same way), clear a
-    dirty BCB (para first 2 KiB only, never erase para), then reboot
-    back to Android and wait for boot completion.
+    Extraction always happens in recovery (root shell on
+    TAB-A05-BA1, uid0/permissive confirmed 2026-12-31), then a
+    dirty BCB is cleared (para first 2 KiB only, never erase
+    para) and the device reboots back to Android.  How recovery
+    is reached, in order:
 
-    A device already running Mefes may answer Magisk su without a
-    reboot; that is tried first only then, and any failure falls
-    through to the recovery path.  `status` receives short on-screen
-    progress lines; failures raise with the next action in the text.
+    - No adb device (stock / first install): guide the user in
+      by hand (power + home, RECOVERY_GUIDE_JA) and poll for
+      recovery adb.  Stock recovery adbd needs only the Google
+      WinUSB driver on Windows, so this avoids the MediaTek
+      VCOM driver that HVCI blocks.  Only when no recovery adb
+      appears within `recovery_wait` seconds do we fall back to
+      the preloader FASTBOOT path (and only then can driver /
+      HVCI guidance appear).
+    - adb device in Android: `adb reboot recovery`.  USB
+      debugging is already authorized, so neither the button
+      combo nor the VCOM preloader path is needed; the old
+      auto-power-off preloader route remains only as a fallback
+      when the reboot command itself fails.  A device already
+      running Mefes may answer Magisk su without a reboot; that
+      is tried first only then.
+    - Already in recovery / fastboot: extract / oem
+      reboot-recovery directly, no guide.
+
+    `status` receives short on-screen progress lines; failures
+    raise with the next action in the text.
     """
     say = status or (lambda m: None)
     resolved: dict[str, Path] = {}
@@ -1152,12 +1279,46 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
     names = "/".join(i.partition for i in missing)
     run = runner or (lambda cmd: _run(cmd))
     if device_mode not in ("adb", "recovery"):
-        # No USB debugging (stock / first install): preloader bootseq
-        # FASTBOOT entry needs no Android authorization.  lk has no
-        # fastboot fetch command (lk.img strings checked 2027-01-01),
-        # so from fastboot we go  and extract in
-        # recovery (root shell) as usual.
-        if not adb or not fastboot:
+        if not adb:
+            raise ValueError(
+                f"{names}がまだありません。端末をUSBでつないで、"
+                "もう一度「ファイルを確認する」を押してください。")
+        if device_mode == "none":
+            # No USB debugging (stock / first install): first
+            # guide the user into recovery by hand (power +
+            # home).  That needs no VCOM driver, so HVCI cannot
+            # block it.  lk has no fastboot fetch command
+            # (lk.img strings checked 2027-01-01), so even the
+            # fallback extracts in recovery (root shell).
+            got = _extract_via_manual_recovery(
+                manifest, missing, resolved, base_dir, cache_dir,
+                adb=adb, names=names, progress=progress, say=say,
+                popen=popen, run=run, sleep=sleep,
+                recovery_wait=recovery_wait)
+            if got is not None:
+                return got
+            if not fastboot:
+                raise ValueError(
+                    "端末がrecoveryに入りませんでした。画面の手順を"
+                    "もう一度試して、「ファイルを確認する」を押し"
+                    "直してください。")
+            # Fallback only now: preloader FASTBOOT entry, the
+            # one path that can need the VCOM driver / HVCI
+            # guidance.
+            return _extract_via_fastboot(
+                manifest, missing, resolved, base_dir, cache_dir,
+                adb=adb, fastboot=fastboot, names=names,
+                progress=progress, say=say, popen=popen, run=run,
+                sleep=sleep, bootseq_mod=bootseq_mod,
+                install_drivers=install_drivers,
+                driver_failure_hint=driver_failure_hint,
+                prompt="recoveryが見えませんでした。別の方法で試します。"
+                       "端末の電源を切って、USBをつないでください…",
+                replug_prompt="電池の画面のままなら、USBを抜き差し"
+                              "してください…")
+        # Already in fastboot (or ambiguous): no guide, go
+        # straight to oem reboot-recovery / preloader watch.
+        if not fastboot:
             raise ValueError(
                 f"{names}がまだありません。端末をUSBでつないで、"
                 "もう一度「ファイルを確認する」を押してください。")
@@ -1172,32 +1333,6 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
         raise ValueError(
             f"{names}がまだありません。端末をUSBでつないで、"
             "もう一度「ファイルを確認する」を押してください。")
-    if device_mode == "adb" and fastboot:
-        # Mainline even when adb sees the device: power off
-        # automatically and take the no-Magisk preloader path
-        # (FASTBOOT -> oem reboot-recovery -> extract), so first
-        # install never depends on USB debugging / su.  USB stays
-        # plugged in; the preloader port appears as the device
-        # shuts down, and we are already watching, so the screen
-        # first says to just wait.  Only if fastboot has not
-        # appeared after ample time does it ask for a replug.  Magisk su
-        # below remains only as a fallback if power-off fails.
-        say("端末の電源を切ります…")
-        try:
-            run(_adb_cmd(adb, serial, "reboot", "-p"))
-        except Exception:
-            pass
-        else:
-            return _extract_via_fastboot(
-                manifest, missing, resolved, base_dir, cache_dir,
-                adb=adb, fastboot=fastboot, names=names,
-                progress=progress, say=say, popen=popen, run=run,
-                sleep=sleep, bootseq_mod=bootseq_mod,
-                install_drivers=install_drivers,
-                driver_failure_hint=driver_failure_hint,
-                prompt="そのまま待ってください…",
-                replug_prompt="電池の画面のままなら、USBを抜き差ししてください…")
-
     def extract_all(methods):
         for img in missing:
             extract_device_image(adb, img, cache_dir, serial=serial,
@@ -1219,10 +1354,37 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
         except Exception:
             say("recoveryに飛ばします…")
     if device_mode == "adb":
+        # USB debugging is already authorized, so rebooting
+        # straight into recovery needs neither the button combo
+        # nor the VCOM preloader path.  Only if that command
+        # itself fails (device presumably still in Android) do
+        # we power off and take the preloader path: USB stays
+        # plugged in, the preloader port appears as the device
+        # shuts down, and we are already watching, so the screen
+        # first says to just wait; a replug is asked for only
+        # after ample time without fastboot.
         say("recoveryに飛ばします…")
         try:
             run(_adb_cmd(adb, serial, "reboot", "recovery"))
         except Exception as exc:
+            if fastboot:
+                say("端末の電源を切ります…")
+                try:
+                    run(_adb_cmd(adb, serial, "reboot", "-p"))
+                except Exception:
+                    pass
+                else:
+                    return _extract_via_fastboot(
+                        manifest, missing, resolved, base_dir,
+                        cache_dir, adb=adb, fastboot=fastboot,
+                        names=names, progress=progress, say=say,
+                        popen=popen, run=run, sleep=sleep,
+                        bootseq_mod=bootseq_mod,
+                        install_drivers=install_drivers,
+                        driver_failure_hint=driver_failure_hint,
+                        prompt="そのまま待ってください…",
+                        replug_prompt="電池の画面のままなら、USBを"
+                                      "抜き差ししてください…")
             raise ValueError(
                 "端末を再起動できませんでした。ケーブルを差し直して、"
                 f"もう一度「ファイルを確認する」を押してください ({exc})")
@@ -1349,18 +1511,30 @@ def find_tool(name: str, bundled_dir: Path | None = None) -> str | None:
     return shutil.which(name)
 
 
+_ADB_STATES = {"device", "recovery", "sideload", "unauthorized",
+               "offline", "bootloader", "host", "no"}
+
+
 def parse_adb_devices(text: str) -> list[tuple[str, str]]:
     out = []
     for line in (text or "").splitlines()[1:]:
         parts = line.split()
-        if len(parts) >= 2:
+        # Skip daemon chatter ("* daemon started successfully") and
+        # error lines: a real row's state is a known adb state.
+        if len(parts) >= 2 and parts[1] in _ADB_STATES:
             out.append((parts[0], parts[1]))
     return out
 
 
 def parse_fastboot_devices(text: str) -> list[str]:
-    return [line.split()[0] for line in (text or "").splitlines()
-            if line.split()]
+    out = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        # Real rows are "<serial>\tfastboot"; error lines like
+        # "fastboot: error: ..." must not become a serial.
+        if len(parts) >= 2 and parts[1] == "fastboot":
+            out.append(parts[0])
+    return out
 
 
 def parse_getvar(text: str, key: str) -> str:
@@ -1728,10 +1902,11 @@ def enter_fastboot(adb, fastboot, expected_serial="", emit=lambda m: None,
     except Exception as exc:
         emit(f"  adb reboot bootloader を実行できません: {exc}")
         return None
-    waited = 0
-    while waited <= timeout:
+    started = time.monotonic()
+    slept = 0
+    while max(time.monotonic() - started, slept) <= timeout:
         sleep(poll)
-        waited += poll
+        slept += poll
         info = detect_device(adb, fastboot, runner=runner)
         if info.mode == "fastboot":
             problems = validate_device_for_flash(info, expected_serial)
@@ -1936,9 +2111,11 @@ def read_para_head(adb, serial="", runner=None):
     if isinstance(raw, str):
         raw = raw.encode()
     try:
-        return base64.b64decode(b"".join(raw.split()), validate=True)
+        head = base64.b64decode(b"".join(raw.split()), validate=True)
     except (binascii.Error, ValueError):
         return b""
+    # A short read must not look like a clean BCB.
+    return head if len(head) == 129 * 1024 else b""
 
 
 def clear_bcb(adb, serial="", emit=lambda m: None, runner=None):
@@ -1985,10 +2162,13 @@ def wait_for_boot(adb, serial="", emit=lambda m: None, should_cancel=None,
     sleep = sleep or _time.sleep
     run = runner or (lambda cmd: hidden_process.run(cmd, capture_output=True,
                                                 text=True, timeout=15))
+    started = _time.monotonic()
+    slept = 0
     waited = 0
     recovery_since = None
     cleared = False
     while waited <= timeout:
+        waited = max(_time.monotonic() - started, slept)
         if should_cancel and should_cancel():
             emit("  起動待ちを中止しました")
             return False
@@ -2028,10 +2208,10 @@ def wait_for_boot(adb, serial="", emit=lambda m: None, should_cancel=None,
                 else:
                     emit("  BCBは正常です。リカバリ画面で再起動を選んでください")
                     return False
-        if waited % 60 == 0 and waited:
-            emit(f"  起動待ち中… {waited}秒 (初回起動は数分かかります)")
+        if int(waited) % 60 == 0 and waited:
+            emit(f"  起動待ち中… {int(waited)}秒 (初回起動は数分かかります)")
         sleep(poll)
-        waited += poll
+        slept += poll
     emit("  起動待ちがタイムアウトしました。画面を確認してください")
     return False
 
@@ -2078,19 +2258,19 @@ def start_journal(path: Path, manifest: Manifest, options: InstallOptions,
     }
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                          encoding="utf-8")
+                          encoding="utf-8-sig")
     return data
 
 
 def _save_journal(path: Path, data: dict) -> None:
     data["updated_at"] = _now_iso()
     Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                          encoding="utf-8")
+                          encoding="utf-8-sig")
 
 
 def load_journal(path: Path) -> dict | None:
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
 
@@ -2195,7 +2375,7 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
     def emit(kind, message, idx=-1):
         if log_file:
             try:
-                with Path(log_file).open("a", encoding="utf-8") as fh:
+                with Path(log_file).open("a", encoding="utf-8-sig") as fh:
                     fh.write(f"{_now_iso()} {message}\n")
             except OSError:
                 pass
@@ -2358,10 +2538,16 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
                 ctx["partial_failures"] = partial
                 return False
             continue
+        output_lines = []
         if proc.stdout is not None:
             for line in proc.stdout:
+                output_lines.append(line)
                 emit("output", "  " + line.rstrip(), i)
         rc = proc.wait()
+        # adb install / fastboot can report failure in text with rc=0.
+        joined = "".join(output_lines)
+        if rc == 0 and ("FAILED" in joined or "Failure [" in joined):
+            rc = 1
         if rc != 0 and step.kind == "reboot":
             # fastboot reboot often dies with usb_read Protocol error
             # exactly because the device left fastboot and is booting.
@@ -2437,7 +2623,7 @@ class AppEntry:
 
 
 def load_apps(manifest_path: Path) -> list[AppEntry]:
-    data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    data = json.loads(Path(manifest_path).read_text(encoding="utf-8-sig"))
     apps = []
     for raw in data.get("apps", []):
         app = AppEntry(**raw)
@@ -2473,7 +2659,7 @@ def download_app(app: AppEntry, cache_dir: Path, progress=None,
         return dest
     if not app.url:
         raise ValueError(f"{app.name}: ダウンロードURLがmanifestにありません")
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    tmp = dest.with_suffix(dest.suffix + f".{os.getpid()}.part")
     last_exc: Exception | None = None
     for attempt in range(retries + 1):
         try:
@@ -2503,6 +2689,10 @@ def download_app(app: AppEntry, cache_dir: Path, progress=None,
         digest = sha256_file(tmp)
         if digest != app.sha256.lower():
             tmp.unlink(missing_ok=True)
+            if retries > 0:
+                return download_app(app, cache_dir, progress=progress,
+                                    timeout=timeout, retries=retries - 1,
+                                    opener=opener, sleep=sleep)
             raise ValueError(f"{app.name}: SHA-256不一致のため破棄しました ({digest})")
     tmp.replace(dest)
     return dest
@@ -2634,19 +2824,26 @@ def extract_magisk_patch_files(apk: Path, dest_dir: Path) -> list[Path]:
 
 
 def _root_run(runner, cmd, timeout=120):
-    run = runner or (lambda c, timeout=timeout: hidden_process.run(
-        c, capture_output=True, text=True, timeout=timeout))
+    if runner is None:
+        return hidden_process.run(cmd, capture_output=True, text=True,
+                                  timeout=timeout)
+    import inspect
     try:
-        return run(cmd, timeout=timeout)
-    except TypeError:
-        return run(cmd)
+        params = inspect.signature(runner).parameters
+        accepts = ("timeout" in params or any(
+            pr.kind == inspect.Parameter.VAR_KEYWORD
+            for pr in params.values()))
+    except (TypeError, ValueError):
+        accepts = False
+    return runner(cmd, timeout=timeout) if accepts else runner(cmd)
 
 
 def _wait_adb_state(adb, serial, want, timeout=180, runner=None, sleep=None,
                     should_cancel=None):
     sleep = sleep or time.sleep
-    waited = 0
-    while waited <= timeout:
+    started = time.monotonic()
+    slept = 0
+    while max(time.monotonic() - started, slept) <= timeout:
         if should_cancel and should_cancel():
             return False
         try:
@@ -2659,7 +2856,7 @@ def _wait_adb_state(adb, serial, want, timeout=180, runner=None, sleep=None,
         if state in want:
             return True
         sleep(3)
-        waited += 3
+        slept += 3
     return False
 
 

@@ -140,7 +140,7 @@ def parse_pnputil_devices(text: str) -> list[WindowsDevice]:
 def enum_connected_devices(runner=None) -> list[WindowsDevice]:
     run = runner or hidden_process.run
     result = run(["pnputil", "/enum-devices", "/connected", "/deviceids"],
-                 capture_output=True, text=True)
+                 capture_output=True, text=True, encoding="cp932", errors="replace", timeout=60)
     return parse_pnputil_devices(result.stdout or "")
 
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import time
 
 import hidden_process
 import urllib.request
@@ -114,32 +115,41 @@ def verify_artifact_file(artifact: Artifact, path: Path) -> bool:
 
 
 def download(artifact: Artifact, dest: Path, opener=None,
-             progress=None) -> Path:
+             progress=None, retries: int = 3, sleep=None) -> Path:
     """Download to dest.part, verify size+SHA-256, then rename.
 
-    A mismatch deletes the partial file and raises; a bad download is
-    never extracted or executed.
+    Network errors and clean-cut truncations (size/SHA mismatch) both
+    retry with backoff; a bad download is never extracted or executed.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_suffix(dest.suffix + ".part")
+    part = dest.with_suffix(dest.suffix + f".{os.getpid()}.part")
     open_url = opener or (lambda url: urllib.request.urlopen(url, timeout=60))
-    done = 0
-    with open_url(artifact.url) as resp, open(part, "wb") as out:
-        while True:
-            chunk = resp.read(256 * 1024)
-            if not chunk:
-                break
-            out.write(chunk)
-            done += len(chunk)
-            if progress:
-                progress(done, artifact.size)
-    if not verify_artifact_file(artifact, part):
+    sleep = sleep or time.sleep
+    last = None
+    for attempt in range(retries):
+        try:
+            done = 0
+            with open_url(artifact.url) as resp, open(part, "wb") as out:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, artifact.size)
+            if verify_artifact_file(artifact, part):
+                part.replace(dest)
+                return dest
+            last = ValueError(
+                f"{artifact.name} {artifact.version}: size/SHA-256 "
+                "mismatch, download discarded")
+        except Exception as exc:  # network error / timeout: retry
+            last = exc
         part.unlink(missing_ok=True)
-        raise ValueError(
-            f"{artifact.name} {artifact.version}: size/SHA-256 mismatch, "
-            "download discarded")
-    part.replace(dest)
-    return dest
+        if attempt + 1 < retries:
+            sleep(2 * (attempt + 1))
+    raise last
 
 
 def safe_extract_zip(zip_path: Path, dest_dir: Path) -> Path:
@@ -165,10 +175,28 @@ def extract_cab(cab_path: Path, dest_dir: Path, runner=None) -> Path:
     run = runner or hidden_process.run
     expand = shutil.which("expand") or r"C:\Windows\System32\expand.exe"
     result = run([expand, "-F:*", str(cab_path), str(dest_dir)],
-                 capture_output=True, text=True)
+                 capture_output=True, text=True, encoding="cp932", errors="replace", timeout=120)
     if result.returncode != 0:
-        raise RuntimeError(f"expand failed: {result.stderr.strip()}")
+        raise RuntimeError(f"expand failed: {(result.stdout or '').strip()} {(result.stderr or '').strip()}")
     return dest_dir
+
+
+def _extract_content_ok(artifact: Artifact, root: Path) -> bool:
+    """Extracted tree still holds the files we actually use.
+
+    A marker alone is not proof: AV quarantine or a user deleting
+    adb.exe must trigger re-extraction, not a permanent failure.
+    """
+    if artifact.expect_dir == ".":
+        return any(root.iterdir()) if root.is_dir() else False
+    base = root / artifact.expect_dir
+    if not base.is_dir():
+        return False
+    if artifact.name.startswith("platform-tools"):
+        exe = ".exe" if artifact.name.endswith("windows") else ""
+        return (base / f"adb{exe}").is_file() and \
+            (base / f"fastboot{exe}").is_file()
+    return any(base.iterdir())
 
 
 def ensure_artifact(artifact: Artifact, cache_dir: Path, opener=None,
@@ -183,13 +211,18 @@ def ensure_artifact(artifact: Artifact, cache_dir: Path, opener=None,
     extract_dir = cache_dir / f"{artifact.name}-{artifact.version}"
     archive = cache_dir / f"{artifact.name}-{artifact.version}.{artifact.kind}"
     marker = extract_dir / ".mefes-verified"
-    if marker.is_file() and marker.read_text(encoding="utf-8").strip() \
-            == artifact.sha256:
+    try:
+        marker_ok = (marker.is_file()
+                     and marker.read_text(encoding="utf-8").strip()
+                     == artifact.sha256)
+    except (OSError, UnicodeDecodeError):
+        marker_ok = False
+    if marker_ok and _extract_content_ok(artifact, extract_dir):
         return extract_dir
     if not verify_artifact_file(artifact, archive):
         archive.unlink(missing_ok=True)
         download(artifact, archive, opener=opener, progress=progress)
-    tmp_dir = cache_dir / f".{artifact.name}-{artifact.version}.tmp"
+    tmp_dir = cache_dir / f".{artifact.name}-{artifact.version}.{os.getpid()}.tmp"
     shutil.rmtree(tmp_dir, ignore_errors=True)
     tmp_dir.mkdir(parents=True)
     try:
@@ -199,7 +232,7 @@ def ensure_artifact(artifact: Artifact, cache_dir: Path, opener=None,
             extract_cab(archive, tmp_dir, runner=runner)
         else:
             raise ValueError(f"unknown artifact kind: {artifact.kind}")
-        if not (tmp_dir / artifact.expect_dir).exists():
+        if not _extract_content_ok(artifact, tmp_dir):
             raise ValueError(
                 f"{artifact.name}: expected {artifact.expect_dir} "
                 "after extraction")
@@ -219,4 +252,5 @@ def cache_dir_for(os_name: str, environ=None, home=None) -> Path:
         base = environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
         return Path(base) / "Mefes" / "cache"
     xdg = environ.get("XDG_CACHE_HOME")
-    return (Path(xdg) if xdg else home / ".cache") / "mefes"
+    base = Path(xdg) if xdg and Path(xdg).is_absolute() else home / ".cache"
+    return base / "mefes"
