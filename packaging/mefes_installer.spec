@@ -21,7 +21,7 @@ a = Analysis(
     pathex=[str(installer_dir)],
     binaries=[],
     datas=[],
-    hiddenimports=["hidden_process", "drivers", "drivers.artifacts",
+    hiddenimports=["hidden_process", "bootseq", "drivers", "drivers.artifacts",
                    "drivers.platform_support", "drivers.windows_drivers",
                    "drivers.linux_udev"],
     hookspath=[],

@@ -438,3 +438,174 @@ class DeviceImageExtractTest(unittest.TestCase):
                 core.ensure_device_image(manifest, img, Path(td),
                                          Path(td) / "c")
         self.assertIn("ファイルを確認する", str(ctx.exception))
+
+
+class RecoveryExtractFlowTest(unittest.TestCase):
+    """Stock first install: verify auto-reboots to recovery, extracts,
+    clears a dirty BCB (para head 2 KiB only), returns to Android."""
+
+    def _imgs(self):
+        import hashlib
+        out = []
+        for part, byte in (("vendor", b"V"), ("vbmeta", b"B")):
+            data = byte * 4096
+            out.append(core.ImageEntry(
+                partition=part, file=f"images/{part}.img",
+                sha256=hashlib.sha256(data).hexdigest(),
+                size=len(data), source="device"))
+        return out
+
+    def _harness(self, su_ok=False):
+        import io
+        state = {"mode": "device", "bcb_dirty": True}
+        cmds = []
+
+        class R:
+            def __init__(self, stdout="", rc=0):
+                self.stdout, self.stderr, self.returncode = stdout, "", rc
+
+        def runner(cmd, timeout=15):
+            cmds.append(cmd)
+            if cmd[1:] == ["devices"]:
+                return R(f"List of devices attached\nS1\t{state['mode']}\n")
+            if cmd[-2:] == ["reboot", "recovery"]:
+                state["mode"] = "recovery"
+                return R()
+            if cmd[-1] == "reboot":
+                state["mode"] = "device"
+                return R()
+            if "sys.boot_completed" in cmd:
+                return R("1\n")
+            if "exec-out" in cmd:  # para head read
+                head = bytearray(129 * 1024)
+                if state["bcb_dirty"]:
+                    head[:13] = b"boot-recovery"
+                head[0x20000:0x20006] = b"ENV_v1"
+                return R(bytes(head))
+            if "shell" in cmd and any("of=/dev/block" in c for c in cmd):
+                state["bcb_dirty"] = False
+                return R()
+            return R()
+
+        class Proc:
+            def __init__(self, out, rc=0):
+                self.stdout = io.BytesIO(out)
+                self.stderr = io.BytesIO(b"")
+                self._rc = rc
+
+            def wait(self):
+                return self._rc
+
+        def popen(cmd, **kw):
+            shell = cmd[-1]
+            if shell.startswith("su -c"):
+                if not su_ok:
+                    return Proc(b"", 1)
+                part = "vendor" if "by-name/vendor" in shell else "vbmeta"
+                return Proc((b"V" if part == "vendor" else b"B") * 4096)
+            part = "vendor" if "by-name/vendor" in shell else "vbmeta"
+            return Proc((b"V" if part == "vendor" else b"B") * 4096)
+
+        return state, cmds, runner, popen
+
+    def test_stock_goes_recovery_extracts_and_returns(self):
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness()
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb", serial="S1",
+                device_mode="adb", mefes_version="",
+                status=statuses.append, popen=popen, runner=runner,
+                sleep=lambda s: None)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        flat = [" ".join(c) for c in cmds]
+        self.assertTrue(any(c.endswith("reboot recovery") for c in flat))
+        self.assertTrue(any(c.endswith(" reboot") for c in flat))
+        self.assertFalse(any("erase" in c for c in flat))
+        self.assertTrue(any("bs=2048" in c and "count=1" in c
+                            for c in flat))  # BCB head only
+        self.assertFalse(state["bcb_dirty"])
+        self.assertIn("recoveryに飛ばします…", statuses)
+        self.assertTrue(any("通常起動へ戻" in s for s in statuses))
+
+    def test_mefes_su_first_no_reboot(self):
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness(su_ok=True)
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb", serial="S1",
+                device_mode="adb", mefes_version="3.3",
+                popen=popen, runner=runner, sleep=lambda s: None)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        self.assertFalse(any("reboot" in " ".join(c) for c in cmds))
+
+    def test_no_device_says_next_action_on_screen(self):
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError) as ctx:
+                core.ensure_device_images(
+                    manifest, imgs, Path(td), Path(td) / "c")
+        self.assertIn("USBでつないで", str(ctx.exception))
+        self.assertIn("ファイルを確認する", str(ctx.exception))
+
+    def test_no_usb_debug_bootseq_fastboot_then_recovery(self):
+        # Stock, no USB debugging: power-off + USB, preloader bootseq
+        # FASTBOOT, oem reboot-recovery, extract, back to Android.
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness()
+        state["mode"] = "recovery"
+        fb_state = {"in_fastboot": False}
+        sent = []
+
+        class R:
+            def __init__(self, stdout="", rc=0):
+                self.stdout, self.stderr, self.returncode = stdout, "", rc
+
+        def runner2(cmd, timeout=15):
+            if cmd[0] == "fastboot":
+                cmds.append(cmd)
+                if cmd[1:] == ["devices"]:
+                    return R("S1\tfastboot\n" if fb_state["in_fastboot"]
+                             else "")
+                if cmd[-2:] == ["oem", "reboot-recovery"]:
+                    return R("OKAY\n")
+                return R()
+            return runner(cmd)
+
+        class FakeBootseq:
+            @staticmethod
+            def find_preloader_ports(runner=None):
+                return ["/dev/ttyACM0"]
+
+            @staticmethod
+            def send_fastboot(port):
+                sent.append(port)
+                fb_state["in_fastboot"] = True
+                return True
+
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb",
+                fastboot="fastboot", device_mode="none",
+                status=statuses.append, popen=popen, runner=runner2,
+                sleep=lambda s: None, bootseq_mod=FakeBootseq)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        self.assertTrue(sent)
+        flat = [" ".join(c) for c in cmds]
+        self.assertTrue(any("oem reboot-recovery" in c for c in flat))
+        self.assertFalse(any("erase" in c for c in flat))
+        self.assertIn("端末の電源を切って、USBをつないでください…",
+                      statuses)
+        self.assertIn("recoveryに飛ばします…", statuses)

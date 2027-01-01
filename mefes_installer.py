@@ -709,6 +709,7 @@ def run_gui(args) -> int:
         auto_detected = Signal(object)
         verify_done = Signal(object)
         verify_progress = Signal(object)
+        verify_status = Signal(object)
 
         def __init__(self, auto_detect=True):
             super().__init__()
@@ -722,6 +723,7 @@ def run_gui(args) -> int:
             self.verifying = False
             self.verify_done.connect(self._on_verified)
             self.verify_progress.connect(self._on_verify_progress)
+            self.verify_status.connect(self._on_verify_status)
             self.thread = None
             self.worker = None
             self._auto_detect_enabled = auto_detect
@@ -1320,6 +1322,7 @@ def run_gui(args) -> int:
             if self.verifying:
                 return
             self.verifying = True
+            self._verify_status_text = ""
             self.verified = False
             self.verify_btn.setEnabled(False)
             self.pkg_label.setText("確認しています… 0%")
@@ -1349,22 +1352,46 @@ def run_gui(args) -> int:
             if self.tools is None:
                 self.ensure_tools(fetch=True)
             adb = (self.tools or {}).get("adb", "")
+            fastboot = (self.tools or {}).get("fastboot", "")
             serial = self.device.serial if self.device.mode in (
                 "adb", "recovery") else ""
+
+            device_mode = self.device.mode
+            mefes_version = self.device.mefes_version
 
             def work():
                 paths, problems = {}, []
                 cache = core.default_rom_cache_dir(manifest)
+                device_imgs = [i for i in manifest.images
+                               if i.source == "device"]
+                other_imgs = [i for i in manifest.images
+                              if i.source != "device"]
+
+                def device_group():
+                    # vendor/vbmetaは配布しない。無ければ端末を
+                    # recoveryへ自動で再起動して取り出す（初回
+                    # インストールの本線）。進捗は画面に出す。
+                    try:
+                        got = core.ensure_device_images(
+                            manifest, device_imgs, base_dir, cache,
+                            adb=adb, serial=serial,
+                            device_mode=device_mode,
+                            mefes_version=mefes_version,
+                            progress=progress,
+                            status=lambda m: self.verify_status.emit(m),
+                            fastboot=fastboot)
+                        return got, None
+                    except (FileNotFoundError, ValueError) as exc:
+                        return {}, str(exc)
+                    finally:
+                        # 抽出が終わったら状態表示を解除し、残りの
+                        # system取得の％表示に戻す。
+                        self.verify_status.emit("")
+                        for img in device_imgs:
+                            fractions[img.partition] = 1.0
 
                 def one(img):
                     try:
-                        if img.source == "device":
-                            # Not distributed: pull vendor/vbmeta from
-                            # the connected device automatically.
-                            return img.partition, core.ensure_device_image(
-                                manifest, img, base_dir, cache,
-                                adb=adb, serial=serial,
-                                progress=progress), None
                         return img.partition, core.resolve_image(
                             manifest, img, base_dir, cache, fetch=True,
                             progress=progress), None
@@ -1373,11 +1400,16 @@ def run_gui(args) -> int:
                     finally:
                         fractions[img.partition] = 1.0
 
-                # 取得（system）と確認（vendor等）を並列に進める。
-                with ThreadPoolExecutor(
-                        max_workers=max(1, len(manifest.images))) as pool:
-                    for partition, path, problem in pool.map(
-                            one, manifest.images):
+                # system取得と端末からの取り出しを並列に進める。
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_device = pool.submit(device_group)
+                    futs = [pool.submit(one, img) for img in other_imgs]
+                    got, problem = fut_device.result()
+                    paths.update(got)
+                    if problem:
+                        problems.append(problem)
+                    for fut in futs:
+                        partition, path, problem = fut.result()
                         if path is not None:
                             paths[partition] = path
                         if problem:
@@ -1393,10 +1425,20 @@ def run_gui(args) -> int:
 
             threading.Thread(target=work, daemon=True).start()
 
+        def _on_verify_status(self, message):
+            # 取り出しの進捗はログではなく画面に出す。並列の
+            # system取得の％表示に上書きされないよう保持する。
+            self._verify_status_text = str(message)
+            self.pkg_label.setText(self._verify_status_text)
+
         def _on_verify_progress(self, event):
             pct, partition, phase = event
             self.pkg_progress.setValue(pct)
-            if partition:
+            if getattr(self, "_verify_status_text", ""):
+                # recovery抽出などの状態表示を優先する。
+                self.pkg_label.setText(
+                    f"{self._verify_status_text} {pct}%")
+            elif partition:
                 self.pkg_label.setText(
                     f"確認しています… {pct}%（{partition}を{phase}中）")
             else:
@@ -1404,6 +1446,7 @@ def run_gui(args) -> int:
 
         def _on_verified(self, outcome):
             problems, results = outcome
+            self._verify_status_text = ""
             self.verifying = False
             self.verify_btn.setEnabled(True)
             self.pkg_progress.setVisible(False)
@@ -1413,13 +1456,15 @@ def run_gui(args) -> int:
                              and all(r.ok for r in results))
             for r in results:
                 self.append_log(f"[verify] {r.partition}: {r.detail} ({r.path.name})")
-            self.pkg_label.setText(
-                "✓ ファイルを確認しました" if self.verified
-                else "✕ まだ揃っていません。端末をUSBでつないで"
-                     "「ファイルを確認する」をもう一度押してください。"
-                     "vendor/vbmetaは端末から自動で取り出します"
-                     "（root化済みかリカバリ状態が必要です）。"
-                     "詳しくは実行ログへ。")
+            if self.verified:
+                self.pkg_label.setText("✓ ファイルを確認しました")
+            elif problems:
+                # 次に何をすればいいかを画面に出す。ログ送りにしない。
+                self.pkg_label.setText("✕ " + problems[0])
+            else:
+                self.pkg_label.setText(
+                    "✕ まだ揃っていません。もう一度「ファイルを確認"
+                    "する」を押してください。")
             self.refresh_summary()
 
         def refresh_summary(self):
@@ -1779,6 +1824,11 @@ def run_gui(args) -> int:
                 window._on_verify_progress((42, "system", "取得"))
                 window.pkg_progress.setVisible(True)
                 assert window.pkg_progress.value() == 42
+                # recovery抽出の状態表示は％更新で消えない。
+                window._on_verify_status("recoveryに飛ばします…")
+                window._on_verify_progress((55, "system", "取得"))
+                assert "recoveryに飛ばします" in window.pkg_label.text(),                     window.pkg_label.text()
+                window._on_verify_status("")
                 _grab("installer-smoke-verifying.png")
                 window.verifying = False
                 window.pkg_progress.setVisible(False)
@@ -1819,6 +1869,12 @@ def run_gui(args) -> int:
                 _grab("installer-smoke-error.png")
                 _shot_options()
                 return
+            # recovery抽出の状態表示は％更新で消えない。
+            window._on_verify_status("recoveryに飛ばします…")
+            window._on_verify_progress((55, "system", "取得"))
+            assert "recoveryに飛ばします" in window.pkg_label.text(),                 window.pkg_label.text()
+            window._on_verify_status("")
+            window.pkg_label.setText("まだ確認していません。")
             name = ("installer-smoke-options.png"
                     if "--smoke-options" in sys.argv
                     else "installer-smoke-initial.png")

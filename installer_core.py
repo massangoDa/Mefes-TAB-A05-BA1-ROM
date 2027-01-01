@@ -20,6 +20,7 @@ import shutil
 import struct
 import subprocess
 
+import bootseq
 import hidden_process
 import time
 from datetime import datetime, timezone
@@ -780,7 +781,7 @@ def resolve_images(manifest: Manifest, base_dir: Path, cache_dir: Path,
 
 def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
                          serial: str = "", popen=None,
-                         progress=None) -> Path:
+                         progress=None, methods=("direct", "su")) -> Path:
     """Extract vendor/vbmeta from the user's own device via adb.
 
     Read-only on the device (dd from by-name).  Plain shell cannot
@@ -796,7 +797,8 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
           "bs=1048576 2>/dev/null")
     # Recovery toybox dd prints its record summary; without the
     # redirect it lands in the image stream (+95 bytes on boot).
-    attempts = [dd, f"su -c '{dd}'"]
+    attempts = [dd if m == "direct" else f"su -c '{dd}'"
+                for m in methods]
     popen = popen or hidden_process.popen
     last = ""
     for shell_cmd in attempts:
@@ -822,9 +824,8 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
     tmp.unlink(missing_ok=True)
     raise ValueError(
         f"{img.partition}を端末から取り出せませんでした ({last})。"
-        "端末画面にMagiskの許可が出ていたら許可して、もう一度"
-        "「ファイルを確認する」を押してください。root化していない"
-        "純正状態では取り出せません。")
+        "ケーブルを差し直して、もう一度「ファイルを確認する」を"
+        "押してください。")
 
 
 def ensure_device_image(manifest: Manifest, img: ImageEntry,
@@ -849,6 +850,245 @@ def ensure_device_image(manifest: Manifest, img: ImageEntry,
                          popen=popen, progress=progress)
     return resolve_image(manifest, img, base_dir, cache_dir,
                          progress=progress)
+
+
+def _adb_state(adb, serial, runner=None):
+    run = runner or (lambda cmd: _run(cmd))
+    try:
+        r = run([adb, "devices"])
+        devices = dict(parse_adb_devices(r.stdout or ""))
+    except Exception:
+        return None
+    if serial:
+        return devices.get(serial)
+    return next(iter(devices.values())) if len(devices) == 1 else None
+
+
+def _wait_adb_state_early(adb, serial, want, timeout=180, runner=None,
+                          sleep=None):
+    sleep = sleep or time.sleep
+    waited = 0
+    while waited <= timeout:
+        if _adb_state(adb, serial, runner=runner) in want:
+            return True
+        sleep(3)
+        waited += 3
+    return False
+
+
+def _extract_via_fastboot(manifest, missing, resolved, base_dir,
+                          cache_dir, adb, fastboot, names, progress,
+                          say, popen, run, sleep, bootseq_mod=None):
+    """Extract vendor/vbmeta with no USB debugging authorization.
+
+    Stock / first install: the user powers the device off and plugs
+    USB; we watch for the preloader COM port (~3 s window) and send
+    the bootseq FASTBOOT string until lk fastboot appears, then
+    oem reboot-recovery and extract in recovery (root shell).
+    lk has no fetch command, so fastboot itself cannot read the
+    partitions.  After extraction we reboot to Android without
+    waiting for boot completion (Android adb may be unauthorized).
+    """
+    sleep = sleep or time.sleep
+    bs = bootseq_mod or bootseq
+
+    def fastboot_serial():
+        try:
+            r = run([fastboot, "devices"])
+            serials = parse_fastboot_devices(
+                (r.stdout or "") + (r.stderr or ""))
+            return serials[0] if serials else ""
+        except Exception:
+            return ""
+
+    fb_serial = fastboot_serial()
+    if not fb_serial:
+        say("端末の電源を切って、USBをつないでください…")
+        waited = 0
+        while waited <= 180 and not fb_serial:
+            for port in bs.find_preloader_ports():
+                bs.send_fastboot(port)
+            sleep(0.2)
+            waited += 0.2
+            if int(waited * 5) % 5 == 0:
+                fb_serial = fastboot_serial()
+        if not fb_serial:
+            raise ValueError(
+                "端末がfastbootに入りませんでした。電源を切ってから"
+                "USBをつなぎ直して、もう一度「ファイルを確認する」"
+                "を押してください。")
+    say("recoveryに飛ばします…")
+    try:
+        run([fastboot, "-s", fb_serial, "oem", "reboot-recovery"])
+    except Exception as exc:
+        raise ValueError(
+            "recoveryへ再起動できませんでした。もう一度「ファイル"
+            f"を確認する」を押してください。({exc})")
+    # Recovery adb serial: same hardware serial, state recovery.
+    rec_serial = ""
+    waited = 0
+    while waited <= 180 and not rec_serial:
+        try:
+            r = run([adb, "devices"])
+            for serial, state in parse_adb_devices(r.stdout or ""):
+                if state == "recovery":
+                    rec_serial = serial
+        except Exception:
+            pass
+        if not rec_serial:
+            sleep(3)
+            waited += 3
+    if not rec_serial:
+        raise ValueError(
+            "端末がrecoveryに入りませんでした。画面を確認して、"
+            "もう一度「ファイルを確認する」を押してください。")
+    error = None
+    try:
+        say(f"recoveryで{names}を取り出しています…")
+        for img in missing:
+            extract_device_image(adb, img, cache_dir,
+                                 serial=rec_serial, popen=popen,
+                                 progress=progress, methods=("direct",))
+    except Exception as exc:
+        error = exc
+    say("通常起動へ戻します…")
+    try:
+        head = read_para_head(adb, rec_serial, runner=run)
+        if bcb_is_dirty(head):
+            clear_bcb(adb, rec_serial, lambda m: None, runner=run)
+    except Exception:
+        pass
+    try:
+        run(_adb_cmd(adb, rec_serial, "reboot"))
+    except Exception:
+        pass
+    if error is not None:
+        raise ValueError(
+            f"{names}を取り出せませんでした。ケーブルを差し直して、"
+            f"もう一度「ファイルを確認する」を押してください。({error})")
+    for img in missing:
+        resolved[img.partition] = resolve_image(
+            manifest, img, base_dir, cache_dir, progress=progress)
+    return resolved
+
+
+def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
+                         cache_dir: Path, adb: str = "",
+                         serial: str = "", device_mode: str = "",
+                         mefes_version: str = "", progress=None,
+                         status=None, popen=None, runner=None,
+                         sleep=None, fastboot: str = "",
+                         bootseq_mod=None) -> dict[str, Path]:
+    """Resolve vendor/vbmeta, extracting from the device if missing.
+
+    Mainline (first install, stock, no root): reboot the connected
+    device into recovery automatically, extract there (recovery is a
+    root shell on TAB-A05-BA1, uid0/permissive confirmed 2026-12-31;
+    the root patch already extracts stock boot the same way), clear a
+    dirty BCB (para first 2 KiB only, never erase para), then reboot
+    back to Android and wait for boot completion.
+
+    A device already running Mefes may answer Magisk su without a
+    reboot; that is tried first only then, and any failure falls
+    through to the recovery path.  `status` receives short on-screen
+    progress lines; failures raise with the next action in the text.
+    """
+    say = status or (lambda m: None)
+    resolved: dict[str, Path] = {}
+    missing = []
+    for img in imgs:
+        try:
+            resolved[img.partition] = resolve_image(
+                manifest, img, base_dir, cache_dir, progress=progress)
+        except FileNotFoundError:
+            missing.append(img)
+    if not missing:
+        return resolved
+    names = "/".join(i.partition for i in missing)
+    run = runner or (lambda cmd: _run(cmd))
+    if device_mode not in ("adb", "recovery"):
+        # No USB debugging (stock / first install): preloader bootseq
+        # FASTBOOT entry needs no Android authorization.  lk has no
+        # fastboot fetch command (lk.img strings checked 2027-01-01),
+        # so from fastboot we go  and extract in
+        # recovery (root shell) as usual.
+        if not adb or not fastboot:
+            raise ValueError(
+                f"{names}がまだありません。端末をUSBでつないで、"
+                "もう一度「ファイルを確認する」を押してください。")
+        return _extract_via_fastboot(
+            manifest, missing, resolved, base_dir, cache_dir,
+            adb=adb, fastboot=fastboot, names=names,
+            progress=progress, say=say, popen=popen, run=run,
+            sleep=sleep, bootseq_mod=bootseq_mod)
+    if not adb or not serial:
+        raise ValueError(
+            f"{names}がまだありません。端末をUSBでつないで、"
+            "もう一度「ファイルを確認する」を押してください。")
+
+    def extract_all(methods):
+        for img in missing:
+            extract_device_image(adb, img, cache_dir, serial=serial,
+                                 popen=popen, progress=progress,
+                                 methods=methods)
+
+    def finish():
+        for img in missing:
+            resolved[img.partition] = resolve_image(
+                manifest, img, base_dir, cache_dir, progress=progress)
+        return resolved
+
+    if device_mode == "adb" and mefes_version:
+        # Already Mefes: Magisk su may work without a reboot.
+        say("端末から取り出しています…")
+        try:
+            extract_all(("su",))
+            return finish()
+        except Exception:
+            say("recoveryに飛ばします…")
+    if device_mode == "adb":
+        say("recoveryに飛ばします…")
+        try:
+            run(_adb_cmd(adb, serial, "reboot", "recovery"))
+        except Exception as exc:
+            raise ValueError(
+                "端末を再起動できませんでした。ケーブルを差し直して、"
+                f"もう一度「ファイルを確認する」を押してください ({exc})")
+        if not _wait_adb_state_early(adb, serial, ("recovery",),
+                                     runner=runner, sleep=sleep):
+            raise ValueError(
+                "端末がリカバリに入りませんでした。画面を確認して、"
+                "もう一度「ファイルを確認する」を押してください。")
+    error = None
+    try:
+        say(f"recoveryで{names}を取り出しています…")
+        extract_all(("direct",))
+    except Exception as exc:
+        error = exc
+    # Always head back to Android, even on extraction failure.
+    say("通常起動へ戻します…")
+    try:
+        head = read_para_head(adb, serial, runner=runner)
+        if bcb_is_dirty(head):
+            clear_bcb(adb, serial, lambda m: None, runner=runner)
+    except Exception:
+        pass
+    try:
+        run(_adb_cmd(adb, serial, "reboot"))
+    except Exception:
+        pass
+    booted = wait_for_boot(adb, serial, emit=lambda m: None,
+                           runner=runner, sleep=sleep)
+    if error is not None:
+        raise ValueError(
+            f"{names}を取り出せませんでした。ケーブルを差し直して、"
+            f"もう一度「ファイルを確認する」を押してください。({error})")
+    if not booted:
+        raise ValueError(
+            "取り出しは終わりましたが、通常起動を確認できませんでした。"
+            "端末画面を確認して、起動したらもう一度「ファイルを確認"
+            "する」を押してください。")
+    return finish()
 
 
 # ---------------------------------------------------------------- root prep
