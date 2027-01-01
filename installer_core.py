@@ -22,6 +22,7 @@ import re
 import shutil
 import struct
 import subprocess
+import queue
 
 import bootseq
 import hidden_process
@@ -214,6 +215,102 @@ def default_rom_cache_dir(manifest: Manifest, platform: str = "",
     else:
         base = Path(environ.get("XDG_CACHE_HOME") or home / ".cache")
     return base / "Mefes" / "rom" / manifest.version
+
+
+def _per_user_base(kind: str, platform: str = "",
+                   home: Path | None = None,
+                   environ: dict | None = None) -> Path:
+    """Per-user cache/state base (never the executable folder).
+
+    The install folder may be read-only (Program Files, a mounted
+    zip, a shared folder); journal/log/APK cache must not live
+    there or the run dies halfway through writing them.
+    """
+    import os
+    import sys
+    platform = platform or sys.platform
+    environ = os.environ if environ is None else environ
+    home = Path.home() if home is None else Path(home)
+    if platform.startswith("win"):
+        base = Path(environ.get("LOCALAPPDATA")
+                    or home / "AppData" / "Local")
+        return base / "Mefes"
+    if platform == "darwin":
+        return (home / "Library"
+                / ("Caches" if kind == "cache" else "Application Support")
+                / "Mefes")
+    if kind == "cache":
+        base = Path(environ.get("XDG_CACHE_HOME") or home / ".cache")
+    else:
+        base = Path(environ.get("XDG_STATE_HOME")
+                    or home / ".local" / "state")
+    return base / "Mefes"
+
+
+def default_state_dir(platform: str = "", home: Path | None = None,
+                      environ: dict | None = None) -> Path:
+    """Journal/log/lock live here (LOCALAPPDATA on Windows)."""
+    return _per_user_base("state", platform, home, environ)
+
+
+def default_apk_cache_dir(platform: str = "", home: Path | None = None,
+                          environ: dict | None = None) -> Path:
+    """Downloaded optional-app APKs live in the per-user cache."""
+    return _per_user_base("cache", platform, home, environ) / "apps"
+
+
+class SingleInstanceLock:
+    """One GUI at a time: two windows would fight over the same
+    cache, journal and device.  Non-blocking OS file lock in the
+    state dir; released by the OS if the process dies, so a crash
+    never leaves a stale lock behind."""
+
+    def __init__(self, state_dir: Path | None = None):
+        self.dir = Path(state_dir) if state_dir else default_state_dir()
+        self.path = self.dir / "mefes-tools.lock"
+        self._fh = None
+
+    def acquire(self) -> bool:
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            fh = open(self.path, "a+")
+        except OSError:
+            return True  # cannot lock: do not block the user
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(),
+                            fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            fh.close()
+            return False
+        self._fh = fh
+        try:
+            fh.seek(0); fh.truncate()
+            fh.write(str(os.getpid())); fh.flush()
+        except OSError:
+            pass
+        return True
+
+    def release(self) -> None:
+        fh, self._fh = self._fh, None
+        if fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
 
 
 def _file_matches(path: Path, sha256: str, size: int = 0,
@@ -1728,6 +1825,7 @@ class WizardStep:
     detect: str = "manual"
     action: list | None = None
     action_label: str = ""
+    action_kind: str = "command"  # command | first_install_prepare
 
 
 def build_unlock_wizard(info: DeviceInfo, adb: str = "adb",
@@ -1747,18 +1845,63 @@ def build_unlock_wizard(info: DeviceInfo, adb: str = "adb",
     fb = [fastboot] + (["-s", serial] if serial else [])
     steps: list = []
     if info.mode != "fastboot":
+        # First install on a stock, locked device: EasyBLU has to be
+        # brought in through SetupLogin first.  One manual action
+        # per screen; the xml placement + local APK server step is
+        # the only automated part before EasyBLU itself.
         steps.append(WizardStep(
-            "connect", "端末をつないでください",
-            "USBケーブルで端末をつなぎ、Androidを起動してください。\n"
-            "USBデバッグをONにして、画面に許可が出たら許可してください。\n"
-            "つながると自動で次へ進みます。",
-            detect="adb"))
+            "factory-reset", "まず初期化してください",
+            "充電を50%以上にして、充電ケーブルをつないだまま、"
+            "端末を工場出荷状態に初期化してください。\n"
+            "初期化すると端末内のデータは全部消えます。\n"
+            "初期化が終わってホーム画面が出たら、下のボタンを"
+            "押してください。",
+            detect="manual"))
+        steps.append(WizardStep(
+            "connect-mtp", "USBでつないでファイル転送にしてください",
+            "USBケーブルで端末をつなぎ、端末側でファイル転送"
+            "（MTP）を選んでください。\n"
+            "PCから内部ストレージが見える状態にしたら、下の"
+            "ボタンを押してください。",
+            detect="manual"))
+        steps.append(WizardStep(
+            "xml-place", "設定ファイルを端末へ置きます",
+            "下のボタンを押すと、このPCで配信サーバーを立てて、"
+            "設定ファイル（test_environment_info.xml）を内部"
+            "ストレージ直下へ自動で置きます。\n"
+            "端末とPCは同じWi-Fi（同じLAN）につないでください。"
+            "ダウンロードはWi-Fi経由で行われます。",
+            detect="manual", action_kind="first_install_prepare",
+            action_label="自動で置く"))
+        steps.append(WizardStep(
+            "setup-taps", "端末側で初期設定を進めてください",
+            "ホーム画面の「まず最初に押そう！」→「わかった」と"
+            "進めてください。\n"
+            "右下に文字が表示されているのを確認してから"
+            "「設定を始める」を押してください。\n"
+            "表示されていない場合は、前のステップに戻って"
+            "設定ファイルを置き直してください。",
+            detect="manual"))
+        steps.append(WizardStep(
+            "wifi", "Wi-Fiにつないでください",
+            "PCと同じWi-Fiにつないで「次へ」を押してください。\n"
+            "「ダウンロード速度」が出たら、もう一度「次へ」を"
+            "押して、端末に触れずに待ってください。",
+            detect="manual"))
+        steps.append(WizardStep(
+            "easyblu-select", "EasyBLUを選んでください",
+            "ログイン画面ではなくアプリ一覧が出たら、"
+            "「Easy BLU」を選んでOKを押してください。\n"
+            "ログイン画面が出た場合は設定ファイルが読めていません。"
+            "初期化からやり直してください。",
+            detect="manual"))
         steps.append(WizardStep(
             "easyblu", "端末側でEasyBLUを実行してください",
-            "純正OSにはOEMロック解除トグルが無いため、先に端末側で"
-            "EasyBLU（CVE-2022-38181利用）を実行して、アンロックできる"
-            "状態にしてください。ここは自動化できません。\n"
-            "終わったら下のボタンを押してください。",
+            "EasyBLUを実行して、アンロックできる状態に"
+            "してください（CVE-2022-38181利用）。\n"
+            "終わったら、開発者向けオプションでUSBデバッグを"
+            "ONにして、PCとつないでください。画面に許可が出たら"
+            "許可してください。",
             detect="manual"))
         argv = [adb] + (["-s", serial] if serial else []) + \
             ["reboot", "bootloader"]
@@ -1803,7 +1946,8 @@ def build_unlock_wizard(info: DeviceInfo, adb: str = "adb",
     steps.append(WizardStep(
         "done", "アンロック完了です",
         "ブートローダーの解除を確認しました。"
-        "インストールへ進めます。",
+        "インストールへ進めます。次に「ファイルを確認する」を"
+            "押すと、vendor/vbmetaの取り出しから進みます。",
         detect="done"))
     return steps
 
@@ -1824,6 +1968,199 @@ def wizard_step_done(step: WizardStep, info: DeviceInfo) -> bool | None:
     if step.detect == "unlocked":
         return info.unlocked is True
     return None
+
+# ------------------------------------------------- first install (stock)
+# Stock, locked TAB-A05-BA1: no OEM-unlock toggle and no adb, so
+# EasyBLU is brought in through SetupLogin.  The xml placed in the
+# internal-storage root points the setup download at a URL; instead
+# of the author's server, Mefes Tools serves the APK itself from a
+# local HTTP server on the LAN.  The APK is fetched from the
+# official GitHub Release and SHA-256 verified; it is never bundled
+# or redistributed by Mefes (the repo has no license file).
+SETUPLOGIN_VERSION = "v1.10.0"
+SETUPLOGIN_URL = ("https://github.com/Kobold831/SetupLogin/releases/"
+                  "download/v1.10.0/SetupLogin-v1.10.0.apk")
+SETUPLOGIN_SHA256 = ("85e7601f58ed434a03375fe311dbfb5c041e8b08d82766"
+                     "2b2c59222e65fd9d16")
+SETUPLOGIN_SIZE = 26336
+SETUPLOGIN_APK_NAME = "TouchSetupLogin.apk"
+XML_NAME = "test_environment_info.xml"
+
+
+def setup_xml(base_url: str) -> bytes:
+    """test_environment_info.xml pointing setup downloads at base_url."""
+    if not base_url.startswith("http://") or not base_url.endswith("/"):
+        raise ValueError("base_url must be http://.../ ")
+    return ("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+            "<connect_info>\n"
+            "  <environment>TouchSetupLogin バイパス有効</environment>\n"
+            f"  <version>{SETUPLOGIN_VERSION}</version>\n"
+            "  <id>townak</id>\n"
+            f"  <url>{base_url}</url>\n"
+            "  <text></text>\n"
+            "</connect_info>\n").encode("utf-8")
+
+
+def lan_ip() -> str:
+    """This PC's LAN address as the device would reach it."""
+    import socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    finally:
+        sock.close()
+
+
+class SetupLoginServer:
+    """Serve the verified SetupLogin APK at <base>open/TouchSetupLogin.apk.
+
+    Only that one path (under a random token prefix) is served;
+    everything else is 404.  Runs until stop() is called.
+    """
+
+    def __init__(self, apk_path: Path, host: str = "", port: int = 0,
+                 token: str = ""):
+        import secrets
+        self.apk_path = Path(apk_path)
+        self.token = token or secrets.token_urlsafe(12)
+        self.host = host or lan_ip()
+        self._port = port
+        self._server = None
+        self.served = 0
+
+    @property
+    def base_url(self) -> str:
+        port = self._server.server_address[1] if self._server else self._port
+        return f"http://{self.host}:{port}/{self.token}/"
+
+    def start(self) -> str:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        apk_path, token, owner = self.apk_path, self.token, self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != f"/{token}/open/{SETUPLOGIN_APK_NAME}":
+                    self.send_error(404)
+                    return
+                data = apk_path.read_bytes()
+                owner.served += 1
+                self.send_response(200)
+                self.send_header("Content-Type",
+                                 "application/vnd.android.package-archive")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("0.0.0.0", self._port), Handler)
+        threading.Thread(target=self._server.serve_forever,
+                         daemon=True).start()
+        return self.base_url
+
+    def stop(self):
+        if self._server:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+
+
+def fetch_setuplogin(cache_dir: Path, opener=None) -> Path:
+    """Download SetupLogin from the official Release, SHA-verified."""
+    app = AppEntry(id="setuplogin", name="SetupLogin",
+                   package="", version=SETUPLOGIN_VERSION,
+                   url=SETUPLOGIN_URL, file=SETUPLOGIN_APK_NAME,
+                   sha256=SETUPLOGIN_SHA256, size=SETUPLOGIN_SIZE)
+    return download_app(app, Path(cache_dir) / "first-install",
+                        opener=opener)
+
+
+def place_xml_mtp(xml_bytes: bytes, platform: str = "", runner=None,
+                  tmp_dir: Path | None = None) -> str:
+    """Copy the xml into the device internal-storage root via MTP.
+
+    Returns a short success note.  Raises ValueError with a
+    user-facing next action on failure.  runner is injectable.
+    """
+    import sys
+    platform = platform or sys.platform
+    run = runner or (lambda cmd: hidden_process.run(
+        cmd, capture_output=True, text=True, timeout=120))
+    tmp_dir = Path(tmp_dir or ".")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    local = tmp_dir / XML_NAME
+    local.write_bytes(xml_bytes)
+    if platform.startswith("win"):
+        script = (
+            "$shell = New-Object -ComObject Shell.Application;"
+            "$dev = $shell.NameSpace(17).Items() | Where-Object "
+            "{ $_.IsFolder -and $_.Name -match 'TAB|Challenge|Mefes|Android' } "
+            "| Select-Object -First 1;"
+            "if (-not $dev) { Write-Error 'device-not-found'; exit 2 };"
+            "$store = $dev.GetFolder.Items() | Where-Object "
+            "{ $_.IsFolder } | Select-Object -First 1;"
+            "if (-not $store) { Write-Error 'storage-not-found'; exit 3 };"
+            f"$store.GetFolder.CopyHere('{local}', 16);"
+            "Start-Sleep -Seconds 2; Write-Output 'ok'")
+        r = run(["powershell", "-NoProfile", "-Command", script])
+        if r.returncode != 0 or "ok" not in (r.stdout or ""):
+            raise ValueError(
+                "端末の内部ストレージが見つかりませんでした。"
+                "USBをつなぎ直して、端末側でファイル転送（MTP）を"
+                "選んでから、もう一度試してください。")
+        return "内部ストレージ直下へ置きました（Windows MTP）"
+    # Linux: gvfs MTP mount, then a plain copy.
+    r = run(["gio", "mount", "-li"])
+    mounts = [ln.split("=", 1)[1].strip() for ln in (r.stdout or "").splitlines()
+              if ln.strip().startswith("mount_root=") and "mtp" in ln]
+    if not mounts:
+        r = run(["gio", "list", "mtp://"])
+        names = [ln.split()[0] for ln in (r.stdout or "").splitlines() if ln.strip()]
+        for name in names:
+            run(["gio", "mount", f"mtp://{name}/"])
+        r = run(["gio", "mount", "-li"])
+        mounts = [ln.split("=", 1)[1].strip()
+                  for ln in (r.stdout or "").splitlines()
+                  if ln.strip().startswith("mount_root=") and "mtp" in ln]
+    if not mounts:
+        raise ValueError(
+            "端末の内部ストレージが見つかりませんでした。"
+            "USBをつなぎ直して、端末側でファイル転送（MTP）を"
+            "選んでから、もう一度試してください。")
+    dest = Path(mounts[0]) / XML_NAME
+    try:
+        shutil.copyfile(local, dest)
+    except OSError as exc:
+        raise ValueError(
+            f"設定ファイルを置けませんでした ({exc})。"
+            "端末側でファイル転送（MTP）が選ばれているか確認して、"
+            "もう一度試してください。") from exc
+    return "内部ストレージ直下へ置きました（Linux MTP）"
+
+
+def prepare_first_install(cache_dir: Path, platform: str = "",
+                          runner=None, opener=None, server=None) -> dict:
+    """Fetch APK, start the local server, place the xml via MTP.
+
+    Returns {"server": SetupLoginServer, "base_url": str,
+    "note": str}.  The caller owns the server and must stop() it
+    when the wizard closes.  On failure the server is stopped and
+    ValueError carries the next action for the screen.
+    """
+    apk = fetch_setuplogin(cache_dir, opener=opener)
+    server = server or SetupLoginServer(apk)
+    base_url = server.start()
+    try:
+        note = place_xml_mtp(setup_xml(base_url), platform=platform,
+                             runner=runner,
+                             tmp_dir=Path(cache_dir) / "first-install")
+    except Exception:
+        server.stop()
+        raise
+    return {"server": server, "base_url": base_url, "note": note}
+
 
 def validate_device_for_flash(info: DeviceInfo, expected_serial: str = "") -> list[str]:
     """Problems that must stop a real flash. Unknown unlocked blocks."""
@@ -2225,12 +2562,28 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
-def journal_path(base_dir: Path) -> Path:
-    return Path(base_dir) / JOURNAL_NAME
+def journal_path(base_dir: Path | None = None,
+                 state_dir: Path | None = None) -> Path:
+    """Journal in the per-user state dir, not the install folder.
+
+    base_dir is accepted for old callers/tests that pass an explicit
+    folder; the GUI passes state_dir (or nothing) so a read-only
+    install folder cannot kill a run halfway.
+    """
+    if state_dir is not None:
+        return Path(state_dir) / JOURNAL_NAME
+    if base_dir is not None:
+        return Path(base_dir) / JOURNAL_NAME
+    return default_state_dir() / JOURNAL_NAME
 
 
-def log_path(base_dir: Path) -> Path:
-    return Path(base_dir) / LOG_NAME
+def log_path(base_dir: Path | None = None,
+             state_dir: Path | None = None) -> Path:
+    if state_dir is not None:
+        return Path(state_dir) / LOG_NAME
+    if base_dir is not None:
+        return Path(base_dir) / LOG_NAME
+    return default_state_dir() / LOG_NAME
 
 
 def start_journal(path: Path, manifest: Manifest, options: InstallOptions,
@@ -2248,6 +2601,7 @@ def start_journal(path: Path, manifest: Manifest, options: InstallOptions,
         "flash_vendor": options.flash_vendor,
         "flash_vbmeta": options.flash_vbmeta,
         "clear_bcb": options.clear_bcb,
+        "root_magisk": options.root_magisk,
         "selected_apps": list(selected_apps),
         "serial": serial,
         "total_steps": total_steps,
@@ -2304,11 +2658,27 @@ def finish_journal(path: Path, status: str, detail: str = "") -> None:
     _save_journal(path, data)
 
 
-def incomplete_journal(base_dir: Path) -> dict | None:
-    """Journal of an interrupted/failed real run, else None."""
-    data = load_journal(journal_path(base_dir))
-    if data and data.get("status") in ("running", "failed", "cancelled"):
-        return data
+def incomplete_journal(base_dir: Path | None = None,
+                       state_dir: Path | None = None) -> dict | None:
+    """Journal of an interrupted/failed real run, else None.
+
+    Checks the per-user state dir first, then the legacy install
+    folder, so a journal written by an older build is still found
+    after the move.
+    """
+    if state_dir is not None:
+        candidates = [journal_path(state_dir=state_dir)]
+        if base_dir is not None:
+            candidates.append(journal_path(base_dir))
+    elif base_dir is not None:
+        candidates = [journal_path(base_dir), journal_path()]
+    else:
+        candidates = [journal_path()]
+    for path in candidates:
+        data = load_journal(path)
+        if data and data.get("status") in (
+                "running", "failed", "cancelled"):
+            return data
     return None
 
 
@@ -2349,6 +2719,42 @@ class ExecEvent:
     step_index: int = -1
 
 
+def _step_timeouts(step: Step, ctx: dict) -> tuple[float, float]:
+    """(total, no-output stall) seconds for a command step."""
+    argv = step.argv or []
+    joined = " ".join(argv)
+    if " flash " in f" {joined} ":
+        total, stall = 900.0, 180.0
+    elif step.kind == "reboot":
+        total, stall = 60.0, 60.0
+    elif " install " in f" {joined} ":
+        total, stall = 300.0, 120.0
+    elif any(w in argv for w in ("erase", "format:ext4")):
+        total, stall = 300.0, 120.0
+    else:
+        total, stall = 300.0, 120.0
+    total = float(step.params.get("timeout", ctx.get("step_timeout", total)))
+    stall = float(step.params.get(
+        "stall_timeout", ctx.get("stall_timeout", stall)))
+    return total, stall
+
+
+def _terminate(proc) -> None:
+    for action in ("terminate", "kill"):
+        fn = getattr(proc, action, None)
+        if fn is None:
+            continue
+        try:
+            fn()
+        except Exception:
+            continue
+        try:
+            proc.wait(timeout=5)
+            return
+        except Exception:
+            continue
+
+
 def execute_plan(steps: list[Step], dry_run: bool = True,
                  should_cancel=None, on_event=None,
                  context: dict | None = None) -> bool:
@@ -2367,6 +2773,7 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
     """
     ctx = context if context is not None else {}
     partial: list[str] = []
+    partial_details: list[dict] = []
     failed_apps: set[str] = set()
     gate_passed = False
     journal = ctx.get("journal_path") if not dry_run else None
@@ -2385,6 +2792,10 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
     def fail(i, step, message):
         if step.optional:
             partial.append(step.title)
+            partial_details.append({
+                "title": step.title, "kind": step.kind,
+                "app_id": step.params.get("app_id", "")})
+            ctx["partial_details"] = partial_details
             if step.params.get("app_id"):
                 failed_apps.add(step.params["app_id"])
             emit("partial", f"  (任意ステップ失敗・続行) {message}", i)
@@ -2538,12 +2949,77 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
                 ctx["partial_failures"] = partial
                 return False
             continue
+        # Stall detection: a hung fastboot flash must not wait
+        # forever with cancel dead.  Per-step total timeout plus
+        # a no-output stall timeout; output resets the stall clock.
+        timeout, stall = _step_timeouts(step, ctx)
         output_lines = []
-        if proc.stdout is not None:
-            for line in proc.stdout:
+        lines_q: queue.Queue = queue.Queue()
+
+        def _reader():
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        lines_q.put(line)
+            except Exception:
+                pass
+            lines_q.put(None)
+
+        threading.Thread(target=_reader, daemon=True).start()
+        started = last_output = last_notice = time.monotonic()
+        stalled = timed_out = cancelled_mid = False
+        while True:
+            try:
+                line = lines_q.get(timeout=0.2)
+            except queue.Empty:
+                line = ""
+            now = time.monotonic()
+            if line is None:
+                break
+            if line:
                 output_lines.append(line)
                 emit("output", "  " + line.rstrip(), i)
+                last_output = now
+                continue
+            if should_cancel and should_cancel() \
+                    and not step.destructive:
+                cancelled_mid = True
+                break
+            if now - started >= timeout:
+                timed_out = True
+                break
+            if now - last_output >= stall:
+                stalled = True
+                break
+            if now - last_notice >= 30 and now - last_output >= 30:
+                last_notice = now
+                emit("output",
+                     f"  実行中です（出力なし {int(now - last_output)}秒）。"
+                     "ケーブルには触らないでください。", i)
+        if stalled or timed_out or cancelled_mid:
+            _terminate(proc)
         rc = proc.wait()
+        if cancelled_mid:
+            emit("cancelled",
+                 f"ステップ{i + 1}「{step.title}」を中止しました", i)
+            if journal:
+                journal_record(journal, i, step.title, "cancelled")
+            ctx["partial_failures"] = partial
+            return False
+        if stalled or timed_out:
+            limit = stall if stalled else timeout
+            msg = (f"ステップ{i + 1}「{step.title}」が"
+                   f"{int(limit)}秒間進まなかったため止めました。"
+                   "端末の画面とUSBケーブルを確認してください。"
+                   "fastboot画面のままなら、ケーブルを抜かずに"
+                   "もう一度実行してください（書き込み済みの部分は"
+                   "同じ内容で上書きされます）。"
+                   "画面が固まっている場合は電源長押しで"
+                   "再起動してからやり直してください。")
+            if not fail(i, step, msg):
+                ctx["partial_failures"] = partial
+                return False
+            continue
         # adb install / fastboot can report failure in text with rc=0.
         joined = "".join(output_lines)
         if rc == 0 and ("FAILED" in joined or "Failure [" in joined):
@@ -2567,11 +3043,18 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
             journal_record(journal, i, step.title, "completed")
 
     ctx["partial_failures"] = partial
+    ctx["partial_details"] = partial_details
     if partial:
+        kinds = {d["kind"] for d in partial_details}
+        if kinds == {"root_patch"}:
+            tail = "root化だけ失敗しました。OSは使えます。"
+        elif kinds <= {"app_fetch", "app_prefetch", "cmd"}:
+            tail = "「アプリだけ再試行」で後から入れ直せます。"
+        else:
+            tail = "失敗した項目だけ後からやり直せます。"
         emit("partial",
-             "OSのインストールは完了しましたが、任意アプリの一部が失敗しました: "
-             + ", ".join(partial)
-             + "。「アプリだけ再試行」で後から入れ直せます。")
+             "OSのインストールは完了しましたが、一部が失敗しました: "
+             + ", ".join(partial) + "。" + tail)
         if journal:
             finish_journal(journal, "partial", ", ".join(partial))
     else:

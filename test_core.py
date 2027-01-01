@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import json
+import pathlib
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -616,8 +618,9 @@ class UnlockWizardTest(unittest.TestCase):
                                          fastboot="fastboot")
         self.assertEqual(
             [s.id for s in steps],
-            ["connect", "easyblu", "reboot", "product", "unlock",
-             "first-boot", "done"])
+            ["factory-reset", "connect-mtp", "xml-place",
+             "setup-taps", "wifi", "easyblu-select", "easyblu",
+             "reboot", "product", "unlock", "first-boot", "done"])
         by_id = {s.id: s for s in steps}
         self.assertEqual(by_id["easyblu"].detect, "manual")
         self.assertIsNone(by_id["easyblu"].action)
@@ -635,10 +638,62 @@ class UnlockWizardTest(unittest.TestCase):
             [s.id for s in steps],
             ["easyblu", "product", "unlock", "first-boot", "done"])
 
-    def test_no_device_starts_at_connect(self):
+    def test_no_device_starts_at_factory_reset(self):
         steps = core.build_unlock_wizard(core.DeviceInfo())
-        self.assertEqual(steps[0].id, "connect")
-        self.assertEqual(steps[0].detect, "adb")
+        self.assertEqual(steps[0].id, "factory-reset")
+        xml_step = [s for s in steps if s.id == "xml-place"][0]
+        self.assertEqual(xml_step.action_kind, "first_install_prepare")
+
+
+class FirstInstallTest(unittest.TestCase):
+    def test_setup_xml_points_at_base_url(self):
+        xml = core.setup_xml("http://192.168.1.2:8080/tok/").decode()
+        self.assertIn("<url>http://192.168.1.2:8080/tok/</url>", xml)
+        self.assertIn(core.SETUPLOGIN_VERSION, xml)
+
+    def test_server_serves_only_apk_path(self):
+        import tempfile, urllib.request, urllib.error
+        with tempfile.TemporaryDirectory() as td:
+            apk = pathlib.Path(td) / core.SETUPLOGIN_APK_NAME
+            apk.write_bytes(b"APKDATA")
+            server = core.SetupLoginServer(apk, host="127.0.0.1",
+                                           token="tok")
+            base = server.start()
+            try:
+                with urllib.request.urlopen(
+                        base + "open/" + core.SETUPLOGIN_APK_NAME,
+                        timeout=5) as resp:
+                    self.assertEqual(resp.read(), b"APKDATA")
+                with self.assertRaises(urllib.error.HTTPError):
+                    urllib.request.urlopen(base + "open/other.apk",
+                                           timeout=5)
+            finally:
+                server.stop()
+
+    def test_place_xml_windows_failure_has_next_action(self):
+        import tempfile
+        def runner(cmd):
+            return subprocess.CompletedProcess(cmd, 2, "", "no")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError) as ctx:
+                core.place_xml_mtp(b"<x/>", platform="win32",
+                                   runner=runner,
+                                   tmp_dir=pathlib.Path(td))
+        self.assertIn("ファイル転送", str(ctx.exception))
+
+    def test_place_xml_linux_copies_to_mtp_mount(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            mount = pathlib.Path(td) / "mtp:host=dev"
+            mount.mkdir()
+            def runner(cmd):
+                return subprocess.CompletedProcess(
+                    cmd, 0, f"mount_root={mount}\n", "")
+            note = core.place_xml_mtp(b"<x/>", platform="linux",
+                                      runner=runner,
+                                      tmp_dir=pathlib.Path(td))
+            self.assertEqual((mount / core.XML_NAME).read_bytes(), b"<x/>")
+            self.assertIn("置きました", note)
 
     def test_step_done_auto_detection(self):
         d = core.DeviceInfo(mode="adb", serial="S1", product="a05ba")
@@ -651,8 +706,7 @@ class UnlockWizardTest(unittest.TestCase):
         fb_open = core.DeviceInfo(mode="fastboot", product="a05ba",
                                   unlocked=True)
         none = core.DeviceInfo()
-        self.assertTrue(core.wizard_step_done(steps["connect"], adb))
-        self.assertFalse(core.wizard_step_done(steps["connect"], none))
+        self.assertIsNone(core.wizard_step_done(steps["factory-reset"], adb))
         self.assertFalse(core.wizard_step_done(steps["reboot"], adb))
         self.assertTrue(core.wizard_step_done(steps["reboot"], fb_locked))
         self.assertTrue(core.wizard_step_done(steps["product"], fb_locked))
@@ -784,3 +838,110 @@ class FirstInstallFixTest(unittest.TestCase):
         self.assertEqual(reboot[0].kind, "reboot")
         kinds = [s.kind for s in steps]
         self.assertLess(kinds.index("reboot"), kinds.index("boot_wait"))
+
+
+class RiskFixTest(unittest.TestCase):
+    """Stall detection, per-user dirs, single instance, partial kinds."""
+
+    def test_flash_stall_is_killed_with_guidance(self):
+        import time as _time
+        class Hang:
+            stdout = iter(())
+            terminated = False
+            def wait(self, timeout=None):
+                return -15
+            def terminate(self):
+                Hang.terminated = True
+        # stdout that never yields: reader thread blocks on it.
+        class HangOut:
+            def __iter__(self):
+                while True:
+                    _time.sleep(10)
+                    yield "x\n"
+        proc = Hang(); proc.stdout = HangOut()
+        events = []
+        started = _time.monotonic()
+        ok = core.execute_plan(
+            [core.Step("system を書き込む",
+                       ["fastboot", "flash", "system", "s.img"])],
+            dry_run=False,
+            on_event=lambda e: events.append(e),
+            context={"popen": lambda argv, **kw: proc,
+                     "stall_timeout": 0.3, "step_timeout": 30})
+        self.assertFalse(ok)
+        self.assertLess(_time.monotonic() - started, 5)
+        self.assertTrue(Hang.terminated)
+        self.assertTrue(any("進まなかった" in e.message
+                            and "もう一度実行" in e.message
+                            for e in events))
+
+    def test_cancel_kills_non_destructive_step(self):
+        import time as _time
+        class HangOut:
+            def __iter__(self):
+                while True:
+                    _time.sleep(10)
+                    yield "x\n"
+        class P:
+            stdout = HangOut()
+            def wait(self, timeout=None):
+                return -15
+            def terminate(self):
+                pass
+        ok = core.execute_plan(
+            [core.Step("アプリ", ["adb", "install", "x.apk"],
+                       optional=True, params={"app_id": "x"})],
+            dry_run=False, should_cancel=lambda: True,
+            context={"popen": lambda argv, **kw: P()})
+        self.assertFalse(ok)
+
+    def test_state_and_apk_dirs_are_per_user(self):
+        win = core.default_state_dir(
+            platform="win32", home=Path("C:/Users/u"),
+            environ={"LOCALAPPDATA": "C:/Users/u/AppData/Local"})
+        self.assertEqual(win, Path("C:/Users/u/AppData/Local/Mefes"))
+        self.assertEqual(
+            core.default_apk_cache_dir(
+                platform="win32", home=Path("C:/Users/u"),
+                environ={"LOCALAPPDATA": "C:/Users/u/AppData/Local"}),
+            Path("C:/Users/u/AppData/Local/Mefes/apps"))
+        linux = core.default_state_dir(
+            platform="linux", home=Path("/home/u"), environ={})
+        self.assertEqual(linux, Path("/home/u/.local/state/Mefes"))
+        self.assertEqual(core.journal_path(state_dir=win),
+                         win / core.JOURNAL_NAME)
+
+    def test_single_instance_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = core.SingleInstanceLock(Path(td))
+            b = core.SingleInstanceLock(Path(td))
+            self.assertTrue(a.acquire())
+            self.assertFalse(b.acquire())
+            a.release()
+            self.assertTrue(b.acquire())
+            b.release()
+
+    def test_journal_records_root_choice(self):
+        m = core.Manifest.load(HERE / "manifest.json")
+        with tempfile.TemporaryDirectory() as td:
+            jp = core.journal_path(state_dir=Path(td))
+            data = core.start_journal(
+                jp, m, core.InstallOptions(profile="first", wipe=True,
+                                           root_magisk=True),
+                ["firefox"], total_steps=3)
+            self.assertTrue(data["root_magisk"])
+            self.assertIsNotNone(core.incomplete_journal(
+                state_dir=Path(td)))
+
+    def test_partial_root_is_not_reported_as_app(self):
+        steps = [core.Step("root化する (Magisk・任意)",
+                           kind="root_patch", optional=True)]
+        ctx = {"root_runner": lambda emit: False}
+        events = []
+        ok = core.execute_plan(steps, dry_run=False, context=ctx,
+                               on_event=lambda e: events.append(e))
+        self.assertTrue(ok)
+        self.assertEqual(ctx["partial_details"][0]["kind"], "root_patch")
+        self.assertTrue(any("root化だけ失敗" in e.message
+                            for e in events))
+        self.assertFalse(any("任意アプリ" in e.message for e in events))

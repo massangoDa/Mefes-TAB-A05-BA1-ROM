@@ -388,14 +388,15 @@ def load_all(manifest_path: Path):
 
 
 def full_plan(manifest, apps, base_dir, options, selected_apps, serial="",
-              tools=None):
+              tools=None, apk_dir=None):
     tools = tools or {}
     adb = tools.get("adb") or core.find_tool("adb", HERE) or "adb"
     fastboot = (tools.get("fastboot")
                 or core.find_tool("fastboot", HERE) or "fastboot")
     # Apps are fetched+verified BEFORE any destructive step; a fetch
     # failure is partial success, never an OS-install failure.
-    steps = core.app_prefetch_steps(apps, selected_apps, base_dir / "apps")
+    apk_dir = Path(apk_dir) if apk_dir else core.default_apk_cache_dir()
+    steps = core.app_prefetch_steps(apps, selected_apps, apk_dir)
     steps += core.image_prefetch_steps(manifest, options)
     # Flash paths: bundled/cache copies that already match; release
     # images fetched by the prefetch step land in the ROM cache.
@@ -412,7 +413,7 @@ def full_plan(manifest, apps, base_dir, options, selected_apps, serial="",
     steps += core.build_plan(manifest, base_dir, options,
                              adb=adb, fastboot=fastboot, serial=serial,
                              image_paths=image_paths)
-    steps += core.app_install_steps(apps, selected_apps, base_dir / "apps",
+    steps += core.app_install_steps(apps, selected_apps, apk_dir,
                                     adb=adb, serial=serial,
                                     include_boot_wait=False,
                                     include_fetch=False)
@@ -525,7 +526,7 @@ def run_gui(args) -> int:
         detected = Signal(object)
         action_done = Signal(object)
 
-        def __init__(self, parent, info, tools, log):
+        def __init__(self, parent, info, tools, log, cache_dir=None):
             super().__init__(parent)
             self.setWindowTitle("ブートローダーのアンロック")
             self.setMinimumSize(560, 460)
@@ -539,6 +540,8 @@ def run_gui(args) -> int:
             self._action_busy = False
             self._action_sent = False
             self._primary_mode = "ack"
+            self.cache_dir = cache_dir
+            self._setup_server = None
             self.detected.connect(self._on_detected)
             self.action_done.connect(self._on_action_done)
 
@@ -602,6 +605,8 @@ def run_gui(args) -> int:
             self.status_label.setText("")
             self.back_btn.setEnabled(False)
             self._primary_mode = "ack"
+            self.cache_dir = cache_dir
+            self._setup_server = None
             self.primary_btn.setText("理解して始める")
             self._refresh_primary()
 
@@ -619,6 +624,12 @@ def run_gui(args) -> int:
                 self.status_label.setText("")
                 self._primary_mode = "close"
                 self.primary_btn.setText("閉じる")
+            elif step.action_kind == "first_install_prepare":
+                self.status_label.setText(
+                    "端末とPCが同じWi-Fiにつながっているか"
+                    "確認してください。")
+                self._primary_mode = "action"
+                self.primary_btn.setText(step.action_label)
             elif step.detect == "manual":
                 self.status_label.setText(
                     "終わったら下のボタンを押してください。")
@@ -725,18 +736,10 @@ def run_gui(args) -> int:
         # -- actions (only on the user's button press) ---------------
         def _run_action(self):
             step = self.steps[self.index]
-            if not step.action or self._action_busy:
+            if step.action_kind == "first_install_prepare":
+                self._run_first_install_prepare()
                 return
-            # Last check before anything is sent: if the device is
-            # already unlocked, do not reboot it or send unlock.
-            info = safe_detect_device(self.tools.get("adb", "adb"),
-                                      self.tools.get("fastboot",
-                                                     "fastboot"))
-            if info.unlocked is True:
-                self.log("[unlock-wizard] 解除済みのため実行しません")
-                self.timer.stop()
-                self.index = len(self.steps) - 1
-                self._show_step()
+            if not step.action or self._action_busy:
                 return
             self._action_busy = True
             self._action_sent = True
@@ -753,7 +756,16 @@ def run_gui(args) -> int:
             argv = list(step.action)
             timeout = 300 if step.id == "unlock" else 60
 
+            adb = self.tools.get("adb", "adb")
+            fastboot = self.tools.get("fastboot", "fastboot")
+
             def work():
+                # Last check before anything is sent, off the GUI
+                # thread: already unlocked -> send nothing.
+                info = safe_detect_device(adb, fastboot)
+                if info.unlocked is True:
+                    self.action_done.emit((-2, "already-unlocked"))
+                    return
                 try:
                     r = hidden_process.run(argv, capture_output=True,
                                        text=True, timeout=timeout)
@@ -767,6 +779,12 @@ def run_gui(args) -> int:
         def _on_action_done(self, result):
             self._action_busy = False
             rc, out = result
+            if rc == -2:
+                self.log("[unlock-wizard] 解除済みのため実行しません")
+                self.timer.stop()
+                self.index = len(self.steps) - 1
+                self._show_step()
+                return
             step = self.steps[self.index]
             if out:
                 self.log(f"[unlock-wizard] {step.id} 結果: {out}")
@@ -780,6 +798,12 @@ def run_gui(args) -> int:
                 self.primary_btn.setText("もう一度試す")
                 self._refresh_primary()
                 return
+            if step.action_kind == "first_install_prepare":
+                self.status_label.setText(out)
+                self._primary_mode = "manual"
+                self.primary_btn.setText("できたら次へ")
+                self._refresh_primary()
+                return
             # Command sent: completion is recognised by polling
             # (fastboot appearance / unlocked: yes), not assumed.
             self.status_label.setText("自動で確認中…")
@@ -788,8 +812,35 @@ def run_gui(args) -> int:
             self._refresh_primary()
             self._poll()
 
+        def _run_first_install_prepare(self):
+            if self._action_busy:
+                return
+            self._action_busy = True
+            self.back_btn.setEnabled(False)
+            self._refresh_primary()
+            self.status_label.setText(
+                "配信サーバーを立てて、設定ファイルを置いています…")
+            cache = self.cache_dir
+
+            def work():
+                try:
+                    if cache is None:
+                        raise ValueError("キャッシュ場所が不明です")
+                    result = core.prepare_first_install(cache)
+                    self._setup_server = result["server"]
+                    self.action_done.emit(
+                        (0, result["note"] + "。この画面は開いたまま"
+                         "にしてください（配信中です）。"))
+                except Exception as exc:
+                    self.action_done.emit((-1, str(exc)))
+
+            threading.Thread(target=work, daemon=True).start()
+
         def closeEvent(self, event):
             self.timer.stop()
+            if self._setup_server is not None:
+                self._setup_server.stop()
+                self._setup_server = None
             super().closeEvent(event)
 
     class Window(QMainWindow):
@@ -797,6 +848,9 @@ def run_gui(args) -> int:
         verify_done = Signal(object)
         verify_progress = Signal(object)
         verify_status = Signal(object)
+        tools_done = Signal(object)
+        manual_detected = Signal(object)
+        log_line = Signal(object)
 
         def __init__(self, auto_detect=True):
             super().__init__()
@@ -819,6 +873,13 @@ def run_gui(args) -> int:
             self._auto_tools_failed = False
             self._data_before_first = True
             self._profile_was_first = False
+            self.state_dir = core.default_state_dir()
+            self.apk_dir = core.default_apk_cache_dir()
+            self._tools_busy = False
+            self._tools_callbacks = []
+            self.tools_done.connect(self._on_tools_done)
+            self.manual_detected.connect(self._on_manual_detected)
+            self.log_line.connect(self.append_log)
 
             root = QWidget()
             # Left: main flow. Right: options panel, always shown
@@ -1038,6 +1099,13 @@ def run_gui(args) -> int:
             self.choice_label.setWordWrap(True)
             self.choice_label.setObjectName("choice")
             layout.addWidget(self.choice_label)
+            # Interrupted previous run: on screen, not only in the
+            # hidden log, with its settings restored below.
+            self.resume_label = QLabel("")
+            self.resume_label.setWordWrap(True)
+            self.resume_label.setObjectName("warning")
+            self.resume_label.setVisible(False)
+            layout.addWidget(self.resume_label)
             row = QHBoxLayout()
             row.setSpacing(8)
             self.plan_btn = QPushButton("実行内容を見る")
@@ -1101,10 +1169,17 @@ def run_gui(args) -> int:
             self.auto_detected.connect(self._on_auto_detected)
             if self._auto_detect_enabled:
                 QTimer.singleShot(300, self._start_auto_detect)
-            incomplete = core.incomplete_journal(base_dir)
+            incomplete = core.incomplete_journal(
+                base_dir, state_dir=self.state_dir)
             if incomplete:
-                self.append_log("[journal] " + core.resume_advice(incomplete))
-                self.append_log("[journal] " + core.restore_guidance())
+                self._restore_journal_settings(incomplete)
+                advice = (core.resume_advice(incomplete) + "\n"
+                          + core.restore_guidance()
+                          + "\n前回の設定を復元しました。"
+                          "確認チェックだけ入れ直してください。")
+                self.resume_label.setText(advice)
+                self.resume_label.setVisible(True)
+                self.append_log("[journal] " + advice)
 
         # -- actions ------------------------------------------------------
         PANEL_W = 360
@@ -1166,8 +1241,8 @@ def run_gui(args) -> int:
                        "fastboot": (self.tools or {}).get("fastboot", "fastboot"),
                        "serial": self.device.serial,
                        "apps_by_id": {a.id: a for a in apps},
-                       "apk_dir": base_dir / "apps",
-                       "log_path": core.log_path(base_dir)}
+                       "apk_dir": self.apk_dir,
+                       "log_path": core.log_path(state_dir=self.state_dir)}
             self.worker = Worker(steps, context)
             self.thread = QThread()
             self.worker.moveToThread(self.thread)
@@ -1179,6 +1254,31 @@ def run_gui(args) -> int:
         def _set_unlock_label(self, text):
             self.unlock_label.setText(text)
             self.unlock_label.setVisible(bool(text))
+
+        def _restore_journal_settings(self, data):
+            """Restore profile/data/root/apps from an interrupted run.
+
+            Confirmation checkboxes are NOT restored: the user must
+            re-check them before anything can run again.
+            """
+            if data.get("profile") == "first":
+                self.first_radio.setChecked(True)
+            else:
+                self.update_radio.setChecked(True)
+                if data.get("wipe"):
+                    self.wipe_radio.setChecked(True)
+                else:
+                    self.keep_radio.setChecked(True)
+            self._profile_chosen_by_user = True
+            self.apply_profile()
+            if getattr(self, "root_check", None) is not None:
+                self.root_check.setChecked(
+                    bool(data.get("root_magisk"))
+                    and self.root_check.isEnabled())
+            selected = set(data.get("selected_apps") or [])
+            for app_id, check in self.app_checks.items():
+                check.setChecked(app_id in selected)
+            self.refresh_summary()
 
         def unlock_flow(self):
             """Guided bootloader unlock."""
@@ -1196,21 +1296,26 @@ def run_gui(args) -> int:
             already unlocked, this stops here and the wizard (and
             any reboot or unlock command) never starts.
             """
-            self.detect(manual=True)
-            if core.unlock_gate(self.device) == "already":
-                self._set_unlock_label(
-                    "✓ ブートローダーは解除済みです。作業は不要です。")
-                self.append_log("[unlock] 解除済みのため開始しません")
-                return
-            if not self.ensure_tools(fetch=True):
-                return
-            wizard = UnlockWizard(self, self.device, self.tools,
-                                  self.append_log)
-            wizard.exec()
-            self.detect(manual=True)
-            if core.unlock_status(self.device) == "already":
-                self._set_unlock_label(
-                    "✓ ブートローダーは解除済みです。")
+            def after_detect():
+                if core.unlock_gate(self.device) == "already":
+                    self._set_unlock_label(
+                        "✓ ブートローダーは解除済みです。作業は不要です。")
+                    self.append_log("[unlock] 解除済みのため開始しません")
+                    return
+                def after_tools(ok):
+                    if not ok:
+                        return
+                    wizard = UnlockWizard(
+                        self, self.device, self.tools, self.append_log,
+                        cache_dir=core.default_rom_cache_dir(manifest))
+                    wizard.exec()
+                    self.detect(manual=True)
+                    if core.unlock_status(self.device) == "already":
+                        self._set_unlock_label(
+                            "✓ ブートローダーは解除済みです。次に"
+                        "「ファイルを確認する」を押してください。")
+                self.ensure_tools_async(True, after_tools)
+            self.detect(manual=True, on_done=after_detect)
 
         def set_log_visible(self, visible):
             self.log.setVisible(visible)
@@ -1235,22 +1340,69 @@ def run_gui(args) -> int:
                 self._scroll_log_to_bottom()
 
         def ensure_tools(self, fetch=True):
-            """Prepare adb/fastboot before detection/install.
-
-            fetch=True downloads pinned official platform-tools on
-            first run; failure shows the reason and stops.  The plan
-            preview passes fetch=False and never downloads.
-            """
+            """Synchronous only for fetch=False (plan preview, no
+            download, no device probe).  Real preparation goes
+            through ensure_tools_async so first-run platform-tools
+            download never freezes the GUI thread."""
+            if self.tools is not None:
+                return True
+            if fetch:
+                raise RuntimeError(
+                    "ensure_tools fetch must use the async path")
             try:
                 self.tools = resolve_tools(
-                    base_dir, fetch=fetch, log=self.append_log,
+                    base_dir, fetch=False, log=self.append_log,
                     os_name=self.os_name)
             except Exception as exc:
                 self.device_label.setText(str(exc))
                 self.append_log(f"[tools] {exc}")
-                QMessageBox.warning(self, "adb/fastbootの準備", str(exc))
                 return False
             return True
+
+        def ensure_tools_async(self, fetch, on_done):
+            """Prepare adb/fastboot on a worker thread.
+
+            on_done(ok) runs on the GUI thread.  Concurrent callers
+            queue behind the one preparation instead of racing the
+            download/cache.
+            """
+            if self.tools is not None:
+                on_done(True)
+                return
+            self._tools_callbacks.append(on_done)
+            if self._tools_busy:
+                return
+            self._tools_busy = True
+            self.device_label.setText(
+                "adb/fastbootを準備しています…\n"
+                "初回だけ公式platform-toolsを取得します。")
+
+            def work():
+                try:
+                    tools = resolve_tools(
+                        base_dir, fetch=fetch,
+                        log=lambda m: self.log_line.emit(m),
+                        os_name=self.os_name)
+                    self.tools_done.emit((tools, None))
+                except Exception as exc:
+                    self.tools_done.emit((None, exc))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _on_tools_done(self, outcome):
+            tools, exc = outcome
+            self._tools_busy = False
+            callbacks, self._tools_callbacks = self._tools_callbacks, []
+            if exc is not None:
+                self.device_label.setText(str(exc))
+                self.append_log(f"[tools] {exc}")
+                QMessageBox.warning(self, "adb/fastbootの準備", str(exc))
+                for cb in callbacks:
+                    cb(False)
+                return
+            self.tools = tools
+            for cb in callbacks:
+                cb(True)
 
         def offer_driver_setup(self):
             """Device not seen: guide driver/permission setup once.
@@ -1298,12 +1450,33 @@ def run_gui(args) -> int:
                     log=self.append_log)
             return False
 
-        def detect(self, _retry=True, manual=False):
+        def detect(self, _retry=True, manual=False, on_done=None):
+            """Manual detection on a worker thread (tools download
+            and the adb/fastboot probe never block the GUI)."""
+            def after_tools(ok):
+                if not ok:
+                    if not manual:
+                        self._auto_tools_failed = True
+                        self._detect_timer.stop()
+                    if on_done:
+                        on_done()
+                    return
+                adb, fastboot = self.tools["adb"], self.tools["fastboot"]
+
+                def probe():
+                    info = safe_detect_device(adb, fastboot)
+                    self.manual_detected.emit(
+                        (info, _retry, manual, on_done))
+
+                threading.Thread(target=probe, daemon=True).start()
+
+            self.ensure_tools_async(True, after_tools)
+
+        def _on_manual_detected(self, outcome):
+            info, _retry, manual, on_done = outcome
             try:
-                self._detect(_retry, manual=manual)
+                self._apply_detected(info, _retry=_retry, manual=manual)
             except Exception as exc:
-                # A Qt slot must never let an exception escape:
-                # PySide aborts the whole app.  Show it plainly.
                 self.device = core.DeviceInfo(
                     mode="none",
                     detail=("端末を確認できませんでした。"
@@ -1312,16 +1485,8 @@ def run_gui(args) -> int:
                 self.device_label.setText(self.device.detail)
                 self.append_log(f"[device] 検出失敗: {exc!r}")
                 self.refresh_summary()
-
-        def _detect(self, _retry=True, manual=False):
-            if not self.ensure_tools(fetch=True):
-                if not manual:
-                    self._auto_tools_failed = True
-                    self._detect_timer.stop()
-                return
-            info = safe_detect_device(self.tools["adb"],
-                                      self.tools["fastboot"])
-            self._apply_detected(info, _retry=_retry, manual=manual)
+            if on_done:
+                on_done()
 
         # -- automatic detection --------------------------------------
         # Startup + 2s polling until a supported device is found.
@@ -1342,12 +1507,17 @@ def run_gui(args) -> int:
                     or QApplication.activeModalWidget() is not None):
                 return
             if self.tools is None:
-                # First tick prepares adb/fastboot (pinned official
-                # download on first run), like the old button did.
-                if not self.ensure_tools(fetch=True):
-                    self._auto_tools_failed = True
-                    self._detect_timer.stop()
-                    return
+                # First tick prepares adb/fastboot on a worker
+                # thread (pinned official download on first run).
+                def after_tools(ok):
+                    if not ok:
+                        self._auto_tools_failed = True
+                        self._detect_timer.stop()
+                        return
+                    self._auto_detect_tick()
+
+                self.ensure_tools_async(True, after_tools)
+                return
             self._detect_busy = True
             adb, fastboot = self.tools["adb"], self.tools["fastboot"]
             def probe():
@@ -1416,6 +1586,13 @@ def run_gui(args) -> int:
             self.refresh_summary()
 
         def verify(self):
+            if self.verifying:
+                return
+            # Tools preparation (first-run download) off-thread too.
+            self.ensure_tools_async(
+                True, lambda ok: ok and self._verify_body())
+
+        def _verify_body(self):
             # 取得とハッシュ計算は時間がかかるので別スレッドで行う。
             # resolve_image が SHA-256 照合まで済ませるので、ここで
             # もう一度ハッシュし直さない（以前は二重に計算していた）。
@@ -1453,8 +1630,6 @@ def run_gui(args) -> int:
                     last_pct[0] = pct
                     self.verify_progress.emit((pct, partition, phase))
 
-            if self.tools is None:
-                self.ensure_tools(fetch=True)
             adb = (self.tools or {}).get("adb", "")
             fastboot = (self.tools or {}).get("fastboot", "")
             serial = self.device.serial if self.device.mode in (
@@ -1760,16 +1935,30 @@ def run_gui(args) -> int:
 
         def install(self):
             self.log_toggle.setChecked(True)
-            if not self.ensure_tools(fetch=True):
-                return
+            previous_serial = self.device.serial
+
+            def after_tools(ok):
+                if not ok:
+                    return
+                adb, fastboot = self.tools["adb"], self.tools["fastboot"]
+
+                def probe():
+                    # Re-detect immediately before the real run,
+                    # off the GUI thread: the stored device may be
+                    # stale or swapped.
+                    info = safe_detect_device(adb, fastboot)
+                    self.manual_detected.emit(
+                        (info, False, True,
+                         lambda: self._install_checked(previous_serial)))
+
+                threading.Thread(target=probe, daemon=True).start()
+
+            self.ensure_tools_async(True, after_tools)
+
+        def _install_checked(self, previous_serial):
             problems = []
             if not self.verified:
                 problems.append("SHA-256照合が済んでいません")
-            # Re-detect immediately before the real run: the stored
-            # device may be stale or swapped.
-            previous_serial = self.device.serial
-            self.device = safe_detect_device(self.tools["adb"],
-                                             self.tools["fastboot"])
             d = self.device
             self.append_log(
                 f"[device] 実行直前に再確認: mode={d.mode} "
@@ -1822,15 +2011,15 @@ def run_gui(args) -> int:
                        "fastboot": self.tools["fastboot"],
                        "serial": self.device.serial,
                        "apps_by_id": {a.id: a for a in apps},
-                       "apk_dir": base_dir / "apps",
+                       "apk_dir": self.apk_dir,
                        "manifest": manifest, "base_dir": base_dir,
                        "rom_cache_dir": core.default_rom_cache_dir(manifest)}
             core.start_journal(
-                core.journal_path(base_dir), manifest, self.options(),
+                core.journal_path(state_dir=self.state_dir), manifest, self.options(),
                 self.selected_apps(), serial=self.device.serial,
                 total_steps=len(steps))
-            context["journal_path"] = core.journal_path(base_dir)
-            context["log_path"] = core.log_path(base_dir)
+            context["journal_path"] = core.journal_path(state_dir=self.state_dir)
+            context["log_path"] = core.log_path(state_dir=self.state_dir)
             self.worker = Worker(steps, context)
             self.thread = QThread()
             self.worker.moveToThread(self.thread)
@@ -1842,13 +2031,15 @@ def run_gui(args) -> int:
         def retry_apps(self):
             if not self.failed_app_ids:
                 return
-            if not self.ensure_tools(fetch=True):
-                return
+            self.ensure_tools_async(
+                True, lambda ok: ok and self._retry_apps_body())
+
+        def _retry_apps_body(self):
             adb = self.tools["adb"]
             steps = core.app_prefetch_steps(apps, self.failed_app_ids,
-                                            base_dir / "apps")
+                                            self.apk_dir)
             steps += core.app_install_steps(
-                apps, self.failed_app_ids, base_dir / "apps", adb=adb,
+                apps, self.failed_app_ids, self.apk_dir, adb=adb,
                 serial=self.device.serial, include_boot_wait=True,
                 include_fetch=False)
             self.append_log("---- アプリだけ再試行 ----", raw=True)
@@ -1863,8 +2054,8 @@ def run_gui(args) -> int:
                        "fastboot": self.tools["fastboot"],
                        "serial": self.device.serial,
                        "apps_by_id": {a.id: a for a in apps},
-                       "apk_dir": base_dir / "apps",
-                       "log_path": core.log_path(base_dir)}
+                       "apk_dir": self.apk_dir,
+                       "log_path": core.log_path(state_dir=self.state_dir)}
             self.worker = Worker(steps, context)
             self.thread = QThread()
             self.worker.moveToThread(self.thread)
@@ -1875,7 +2066,7 @@ def run_gui(args) -> int:
 
         def export_log(self):
             path, _ = QFileDialog.getSaveFileName(
-                self, "ログを保存", str(base_dir / core.LOG_NAME),
+                self, "ログを保存", str(self.state_dir / core.LOG_NAME),
                 "Log (*.log *.txt)")
             if not path:
                 return
@@ -1901,19 +2092,36 @@ def run_gui(args) -> int:
             self._set_busy(False)
             self.refresh_summary()
             partial = []
+            details = []
             if self.worker:
                 partial = self.worker.context.get("partial_failures") or []
+                details = self.worker.context.get("partial_details") or []
             if ok and partial:
-                self.failed_app_ids = [
-                    a.id for a in apps
-                    if any(a.name in title for title in partial)]
+                # Classify: a failed root step is not an app failure
+                # and must not be reported (or retried) as one.
+                app_ids = [d["app_id"] for d in details if d.get("app_id")]
+                if not app_ids and not details:
+                    app_ids = [a.id for a in apps
+                               if any(a.name in t for t in partial)]
+                self.failed_app_ids = app_ids
                 self.retry_apps_btn.setVisible(bool(self.failed_app_ids))
                 self.retry_apps_btn.setEnabled(bool(self.failed_app_ids))
+                kinds = {d.get("kind") for d in details}
+                if kinds == {"root_patch"}:
+                    title = "OSは完了、root化だけ失敗"
+                    tail = ("\nroot化だけ失敗しました。OSはそのまま"
+                            "使えます。root化は後からやり直せます。")
+                elif app_ids and kinds <= {"app_fetch", "app_prefetch",
+                                           "cmd", None}:
+                    title = "OSは完了、アプリ一部失敗"
+                    tail = "\n「アプリだけ再試行」で後から入れ直せます。"
+                else:
+                    title = "OSは完了、一部失敗"
+                    tail = "\n失敗した項目だけ後からやり直せます。"
                 QMessageBox.information(
-                    self, "OSは完了、アプリ一部失敗",
-                    "OSのインストールは完了しました。失敗した任意アプリ: "
-                    + ", ".join(partial)
-                    + "\n「アプリだけ再試行」で後から入れ直せます。")
+                    self, title,
+                    "OSのインストールは完了しました。失敗した項目: "
+                    + ", ".join(partial) + tail)
             elif not ok:
                 QMessageBox.warning(
                     self, "途中で止まりました",
@@ -1934,7 +2142,9 @@ def run_gui(args) -> int:
     # crashes, excepthook for Python ones.
     import faulthandler, traceback
     try:
-        _crash = open(HERE / "installer-crash.log", "a", buffering=1)
+        _state = core.default_state_dir()
+        _state.mkdir(parents=True, exist_ok=True)
+        _crash = open(_state / "installer-crash.log", "a", buffering=1)
     except OSError:
         import tempfile
         _crash = open(Path(tempfile.gettempdir()) / "mefes-installer-crash.log",
@@ -1947,7 +2157,19 @@ def run_gui(args) -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Mefes Tools")
     ui_theme.apply(app)
+    # Single instance: two windows would fight over cache, journal
+    # and the device.  Smoke runs are exempt (headless checks).
+    _instance_lock = None
+    if "--smoke" not in sys.argv:
+        _instance_lock = core.SingleInstanceLock()
+        if not _instance_lock.acquire():
+            QMessageBox.warning(
+                None, "Mefes Toolsは起動中です",
+                "Mefes Toolsが既に起動しています。"
+                "そちらのウィンドウで続けてください。")
+            return 0
     window = Window(auto_detect="--smoke" not in sys.argv)
+    window._instance_lock = _instance_lock
     window.show()
     if "--smoke" in sys.argv:  # headless check: build UI, grab, quit
         from PySide6.QtCore import QTimer

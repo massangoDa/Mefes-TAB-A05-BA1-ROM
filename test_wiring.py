@@ -1426,3 +1426,19 @@ class AuditRegressionTest(unittest.TestCase):
             a = Path(td) / "a.bin"; b = Path(td) / "b.bin"
             a.write_bytes(b"x" * 16); b.write_bytes(b"y" * 16)
             self.assertNotEqual(core.sha256_file(a), core.sha256_file(b))
+
+
+class AsyncGuiTest(unittest.TestCase):
+    """Tools prep and detection must not run on the GUI thread."""
+
+    def test_no_sync_tools_fetch_or_probe_in_gui_slots(self):
+        src = (HERE / "mefes_installer.py").read_text(encoding="utf-8")
+        self.assertNotIn("self.ensure_tools(fetch=True)", src)
+        self.assertIn("ensure_tools_async", src)
+        self.assertIn("SingleInstanceLock", src)
+        self.assertIn("default_state_dir", src)
+        self.assertIn("default_apk_cache_dir", src)
+        self.assertNotIn('base_dir / "apps"', src)
+        self.assertNotIn("journal_path(base_dir)", src)
+        self.assertIn("resume_label", src)
+        self.assertIn("_restore_journal_settings", src)
