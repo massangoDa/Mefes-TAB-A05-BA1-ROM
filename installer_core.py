@@ -12,11 +12,12 @@ Safety rules baked in from real-device findings (2026-12-31):
 """
 from __future__ import annotations
 
-import base64
 import hashlib
+import threading
 import json
 import re
 import shutil
+import struct
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -106,9 +107,28 @@ class Manifest:
         raise KeyError(partition)
 
 
-def sha256_file(path: Path, progress=None, chunk: int = 1024 * 1024) -> str:
+_SHA_CACHE: dict = {}
+_SHA_CACHE_LOCK = threading.Lock()
+
+
+def sha256_file(path: Path, progress=None, chunk: int = 8 * 1024 * 1024) -> str:
+    """SHA-256 of a file, memoized per process on (inode, size, mtime).
+
+    The GUI resolves images (hash check) and then builds the install
+    plan (hash check again) in one process; without this the same
+    2.3GB was hashed over and over.  A changed file has a different
+    mtime/inode and is hashed fresh.
+    """
+    st = path.stat()
+    key = (st.st_ino, st.st_size, st.st_mtime_ns)
+    with _SHA_CACHE_LOCK:
+        cached = _SHA_CACHE.get(key)
+    if cached is not None:
+        if progress:
+            progress(st.st_size, st.st_size)
+        return cached
     h = hashlib.sha256()
-    total = path.stat().st_size
+    total = st.st_size
     done = 0
     with path.open("rb") as fh:
         while True:
@@ -119,7 +139,10 @@ def sha256_file(path: Path, progress=None, chunk: int = 1024 * 1024) -> str:
             done += len(buf)
             if progress:
                 progress(done, total)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    with _SHA_CACHE_LOCK:
+        _SHA_CACHE[key] = digest
+    return digest
 
 
 @dataclass
@@ -147,7 +170,8 @@ def verify_package(manifest: Manifest, base_dir: Path, progress=None,
             continue
         digest = sha256_file(
             path,
-            progress=(lambda d, t, p=img.partition: progress(p, d, t)) if progress else None,
+            progress=(lambda d, t, p=img.partition:
+                      progress(p, d, t, "確認")) if progress else None,
         )
         ok = digest.lower() == img.sha256.lower()
         results.append(
@@ -186,10 +210,15 @@ def default_rom_cache_dir(manifest: Manifest, platform: str = "",
     return base / "Mefes" / "rom" / manifest.version
 
 
-def _file_matches(path: Path, sha256: str, size: int = 0) -> bool:
-    return (path.is_file()
-            and (not size or path.stat().st_size == size)
-            and sha256_file(path) == sha256.lower())
+def _file_matches(path: Path, sha256: str, size: int = 0,
+                  progress=None, partition: str = "") -> bool:
+    if not path.is_file() or (size and path.stat().st_size != size):
+        return False
+    digest = sha256_file(
+        path,
+        progress=(lambda d, t: progress(partition, d, t, "確認"))
+        if progress else None)
+    return digest == sha256.lower()
 
 
 def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
@@ -209,7 +238,8 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     dest = cache_dir / Path(img.file).name
-    if _file_matches(dest, img.sha256, img.size):
+    if _file_matches(dest, img.sha256, img.size,
+                     progress=progress, partition=img.partition):
         return dest
     tmp = dest.with_suffix(dest.suffix + ".part")
     last_exc: Exception | None = None
@@ -221,13 +251,14 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
             with open_url(req, timeout=timeout) as resp, tmp.open("wb") as fh:
                 total = int(resp.headers.get("Content-Length") or img.size or 0)
                 while True:
-                    buf = resp.read(1024 * 256)
+                    buf = resp.read(1024 * 1024)
                     if not buf:
                         break
                     fh.write(buf)
                     done += len(buf)
                     if progress:
-                        progress(img.partition, done, total)
+                        # Work units: download (size) + hash (size).
+                        progress(img.partition, done, total * 2, "取得")
             break
         except Exception as exc:
             last_exc = exc
@@ -240,7 +271,10 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
     if img.size and tmp.stat().st_size != img.size:
         tmp.unlink(missing_ok=True)
         raise ValueError(f"{img.partition}: サイズ不一致のため破棄しました")
-    digest = sha256_file(tmp)
+    digest = sha256_file(
+        tmp,
+        progress=(lambda d, t: progress(
+            img.partition, t + d, t * 2, "確認")) if progress else None)
     if digest != img.sha256.lower():
         tmp.unlink(missing_ok=True)
         raise ValueError(f"{img.partition}: SHA-256不一致のため破棄しました ({digest})")
@@ -249,24 +283,422 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
 
 
 
-def apply_vendor_patch(src: Path, dest: Path, patch_path: Path) -> Path:
-    """Patch an extracted vendor image to the Mefes vendor locally.
+# ------------------------------------------------------- vendor patch
+# The Mefes vendor is generated on the user's PC from the vendor
+# image extracted from their own device, by the transformation
+# rules below.  No vendor-derived byte fragments are distributed:
+# the only embedded texts are Mefes' own SELinux appends.  The
+# rules reproduce the verified vendor-mefes13-v4 image byte for
+# byte from any accepted base (stock, or an earlier Mefes vendor),
+# and the result is kept only on an exact target SHA-256 match.
+VENDOR_IMAGE_SIZE = 891289600
+VENDOR_TARGET_SHA256 = (
+    "53e3c9bbe3f4f9c126a270d0943884603f7e48ec14a0029173bfa1d6e0aa7d0f")
+VENDOR_BASE_SHA256 = frozenset({
+    # stock vendor extracted from TAB-A05-BA1
+    "208029f309340b447e08f7eee98fa4e5934be12414eac5757097bcb6026e0f05",
+    # earlier Mefes vendor stages (v1 / v2 / v3)
+    "bb6013ba74cc2de4d69fab9a0bb0ba32ab314254a3972e2f5fb3d7a9020aca0d",
+    "3eec3a0f2a715823c7b861cfb4c8f34cd2d98c58117b9f74353c4b2da7b30407",
+    "f107fe6fe08cbfcb1e0ff3662b7b856063d82b6dea8ca6edbc4c36a19c82df73",
+})
+# Fixed timestamp for deletion metadata (inode dtime, superblock
+# wtime) so generation is reproducible and matches the verified
+# image regardless of when it runs.
+_VENDOR_FIXED_TIME = 1798717376
+# Superblock s_kbytes_written of the verified image after the
+# deletion step; fixed for the same reproducibility reason.
+_VENDOR_KBYTES_WRITTEN = 684
 
-    The patch file holds only the byte runs Mefes changes (fstab/init
-    crypto fixes, feature/odm removals, SELinux appends, identity);
-    the proprietary vendor content comes from the user's own device
-    and is never redistributed. Unknown base SHA -> refuse.
-    Result must match the patch target SHA-256 or nothing is kept.
+_VENDOR_SELINUX_APPENDS = {
+    '/etc/selinux/vendor_sepolicy.cil': b'; Mefes vendor-v4 SELinux append for /vendor/etc/selinux/vendor_sepolicy.cil\n; Base: vendor-mefes13-v3.img sha256 f107fe6fe08cbfcb1e0ff3662b7b856063d82b6dea8ca6edbc4c36a19c82df73\n; NOT applied. Append at end of vendor_sepolicy.cil in vendor-v4 build.\n; Evidence: logs/logcat-avb19.txt, logs/analysis-vendor-v4-selinux.log\n;\n; init.mt8168.rc writes /dev/wmtWifi "1"/"0" (WiFi power control).\n(allow vendor_init_28_0 wmtWifi_device (chr_file (write open)))\n; MTK audio HAL writes to audioserver-owned pipe (fifo) at AudioFlinger start.\n(allow mtk_hal_audio audioserver_28_0 (fifo_file (write)))\n; OMX mediacodec reads ro.mtk_crossmount_support / ro.mtk_deinterlace_support.\n; Pair with vendor_property_contexts.append relabeling those two props to\n; vendor_default_prop; do NOT allow default_prop broadly.\n(allow mediacodec_28_0 vendor_default_prop_28_0 (file (read getattr map open)))\n; system_server getattr /proc/last_kmsg x2/boot: diagnostic only, no allow.\n(dontaudit system_server_28_0 proc_last_kmsg (file (getattr)))\n',
+    '/etc/selinux/vendor_property_contexts': b'# Mefes vendor-v4 append for /vendor/etc/selinux/vendor_property_contexts\n# NOT applied. Without this, ro.mtk_* falls back to plat default_prop and\n# mediacodec is denied (16x in logcat-avb19). Exact names only, no ro.mtk. prefix.\nro.mtk_crossmount_support    u:object_r:vendor_default_prop:s0\nro.mtk_deinterlace_support   u:object_r:vendor_default_prop:s0\n',
+    '/etc/selinux/vendor_file_contexts': b'# Mefes vendor-v4 append for /vendor/etc/selinux/vendor_file_contexts\n# NOT applied. libpq_cust.so is vendor_file today while libpq_prot.so and\n# libpq_cust_base.so are same_process_hal_file; bootanim/zygote open denied.\n# IMPORTANT: contexts alone do not relabel the existing inode in the image.\n# Builder must also ea_set security.selinux=u:object_r:same_process_hal_file:s0\n# on /lib/libpq_cust.so and /lib64/libpq_cust.so (preserve uid/gid/mode).\n/vendor/lib(64)?/libpq_cust\\.so\t\tu:object_r:same_process_hal_file:s0\n',
+}
+
+# odm payloads that must go: GMS leftovers whose absence of GMS
+# makes them FATAL, plus the GoogleTTS voice data under /odm/tts.
+_VENDOR_REMOVE_ROOTS = (
+    "/odm/app/Drive", "/odm/app/GmailPrebuilt", "/odm/app/GoogleTTS",
+    "/odm/app/MarkupGoogle",
+    "/odm/app/NexusWallpapersStubPrebuilt2017", "/odm/app/Photos",
+    "/odm/app/PixelLiveWallpapersPrebuilt2018", "/odm/app/talkback",
+    "/odm/tts",
+)
+
+
+def _crc16(crc: int, data: bytes) -> int:
+    # Linux lib/crc16 (poly 0x8005, reflected); group descriptor
+    # checksums (gdt_csum) use it over uuid + group + descriptor.
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+class _VendorExt4:
+    """Minimal ext4 editor for the vendor transformation.
+
+    Only what the rules need, on the exact filesystem shape of
+    the accepted bases (4 KiB blocks, 256-byte inodes, 32-byte
+    group descriptors, no metadata_csum): path lookup, in-place
+    file rewrite within existing extents, directory unlink with
+    bitmap/descriptor/superblock accounting, and setting an
+    inode-body security.selinux xattr.  Anything unexpected
+    raises ValueError and nothing is kept.
     """
-    patch = json.loads(Path(patch_path).read_text(encoding="utf-8"))
+
+    BS = 4096
+
+    def __init__(self, data: bytearray):
+        self.d = data
+        sb = data[1024:2048]
+        if struct.unpack_from("<H", sb, 56)[0] != 0xEF53:
+            raise ValueError("vendor: ext4イメージではありません")
+        self.blocks = struct.unpack_from("<I", sb, 4)[0]
+        if struct.unpack_from("<I", sb, 24)[0] != 2:  # 4 KiB blocks
+            raise ValueError("vendor: 想定外のブロックサイズです")
+        self.bpg = struct.unpack_from("<I", sb, 32)[0]
+        self.ipg = struct.unpack_from("<I", sb, 40)[0]
+        self.inode_size = struct.unpack_from("<H", sb, 88)[0]
+        ro_compat = struct.unpack_from("<I", sb, 100)[0]
+        if self.inode_size != 256 or ro_compat & 0x0400:
+            raise ValueError("vendor: 想定外のext4形式です")
+        self.uuid = bytes(sb[104:120])
+        self.ngroups = (self.blocks + self.bpg - 1) // self.bpg
+        self._mod_ib: set[int] = set()
+        self._mod_bb: set[int] = set()
+
+    def _desc(self, group: int) -> dict:
+        off = self.BS + group * 32
+        bb, ib, it = struct.unpack_from("<III", self.d, off)
+        fb, fi, ud = struct.unpack_from("<HHH", self.d, off + 12)
+        return {"off": off, "bb": bb, "ib": ib, "it": it,
+                "fb": fb, "fi": fi, "ud": ud}
+
+    def _inode_off(self, ino: int) -> int:
+        group, idx = divmod(ino - 1, self.ipg)
+        return self._desc(group)["it"] * self.BS + idx * self.inode_size
+
+    def _inode(self, ino: int) -> dict:
+        off = self._inode_off(ino)
+        raw = self.d[off:off + self.inode_size]
+        mode = struct.unpack_from("<H", raw, 0)[0]
+        size = struct.unpack_from("<I", raw, 4)[0]
+        if mode & 0o170000 == 0o100000:
+            size |= struct.unpack_from("<I", raw, 108)[0] << 32
+        return {"off": off, "mode": mode, "size": size,
+                "links": struct.unpack_from("<H", raw, 26)[0],
+                "acl": struct.unpack_from("<I", raw, 104)[0],
+                "raw": raw}
+
+    def _extents(self, ino: int) -> list[tuple[int, int, int]]:
+        raw = self._inode(ino)["raw"]
+        magic, entries, _max, depth = struct.unpack_from("<HHHH", raw, 40)
+        if magic != 0xF30A or depth != 0:
+            raise ValueError("vendor: 想定外のextent形式です")
+        out = []
+        for i in range(entries):
+            logical, length, start_hi, start_lo = struct.unpack_from(
+                "<IHHI", raw, 52 + i * 12)
+            if length > 32768:  # uninitialized extent marker
+                length -= 32768
+            out.append((logical, length, (start_hi << 32) | start_lo))
+        return sorted(out)
+
+    def read_file(self, ino: int) -> bytes:
+        size = self._inode(ino)["size"]
+        out = bytearray()
+        for _logical, length, start in self._extents(ino):
+            for i in range(length):
+                out += self.d[(start + i) * self.BS:(start + i + 1) * self.BS]
+        return bytes(out[:size])
+
+    def rewrite_file(self, ino: int, content: bytes) -> None:
+        """Rewrite in place inside the existing extents, zero-padded."""
+        extents = self._extents(ino)
+        capacity = sum(length for _l, length, _s in extents) * self.BS
+        if len(content) > capacity:
+            raise ValueError("vendor: 書き換え先の容量が足りません")
+        buf = content + b"\0" * (capacity - len(content))
+        pos = 0
+        for _logical, length, start in extents:
+            for i in range(length):
+                self.d[(start + i) * self.BS:(start + i + 1) * self.BS] = \
+                    buf[pos:pos + self.BS]
+                pos += self.BS
+        off = self._inode_off(ino)
+        struct.pack_into("<I", self.d, off + 4, len(content) & 0xFFFFFFFF)
+        if self._inode(ino)["mode"] & 0o170000 == 0o100000:
+            struct.pack_into("<I", self.d, off + 108,
+                             (len(content) >> 32) & 0xFFFFFFFF)
+
+    def _dir_entries(self, ino: int):
+        for _logical, length, start in self._extents(ino):
+            for i in range(length):
+                blk, pos = start + i, 0
+                while pos < self.BS:
+                    eino, rec_len = struct.unpack_from(
+                        "<IH", self.d, blk * self.BS + pos)
+                    name_len = self.d[blk * self.BS + pos + 6]
+                    name = bytes(self.d[blk * self.BS + pos + 8:
+                                        blk * self.BS + pos + 8 + name_len]
+                                 ).decode()
+                    yield blk, pos, eino, rec_len, name
+                    if rec_len == 0:
+                        break
+                    pos += rec_len
+
+    def lookup(self, path: str) -> int:
+        ino = 2
+        for part in (p for p in path.split("/") if p):
+            found = None
+            for _blk, _pos, eino, _rec, name in self._dir_entries(ino):
+                if eino and name == part:
+                    found = eino
+                    break
+            if not found:
+                raise ValueError(f"vendor: {path} がありません")
+            ino = found
+        return ino
+
+    def exists(self, path: str) -> bool:
+        try:
+            self.lookup(path)
+            return True
+        except ValueError:
+            return False
+
+    def _unlink(self, parent_ino: int, name: str) -> int:
+        prev = None
+        for blk, pos, eino, rec_len, ename in self._dir_entries(parent_ino):
+            if eino and ename == name:
+                if pos == 0:
+                    struct.pack_into("<I", self.d, blk * self.BS + pos, 0)
+                else:
+                    pblk, ppos, _pe, prec, _pn = prev
+                    if pblk != blk:
+                        raise ValueError("vendor: 想定外のディレクトリ形式です")
+                    struct.pack_into("<H", self.d,
+                                     pblk * self.BS + ppos + 4,
+                                     prec + rec_len)
+                return eino
+            prev = (blk, pos, eino, rec_len, ename)
+        raise ValueError(f"vendor: {name} がありません")
+
+    def _clear_bit(self, bitmap_block: int, bit: int) -> None:
+        off = bitmap_block * self.BS + bit // 8
+        if not (self.d[off] >> (bit % 8)) & 1:
+            raise ValueError("vendor: bitmapの状態が想定と違います")
+        self.d[off] &= ~(1 << (bit % 8))
+
+    def _desc_add(self, group: int, fb: int = 0, fi: int = 0,
+                  ud: int = 0) -> None:
+        desc = self._desc(group)
+        struct.pack_into("<HHH", self.d, desc["off"] + 12,
+                         desc["fb"] + fb, desc["fi"] + fi,
+                         desc["ud"] + ud)
+
+    def _free_inode(self, ino: int) -> None:
+        info = self._inode(ino)
+        if info["acl"]:
+            raise ValueError("vendor: 想定外のxattr形式です")
+        for _logical, length, start in self._extents(ino):
+            for i in range(length):
+                blk = start + i
+                group = blk // self.bpg
+                self._clear_bit(self._desc(group)["bb"], blk % self.bpg)
+                self._mod_bb.add(group)
+                self._desc_add(group, fb=1)
+        group = (ino - 1) // self.ipg
+        self._clear_bit(self._desc(group)["ib"], (ino - 1) % self.ipg)
+        self._mod_ib.add(group)
+        self._desc_add(group, fi=1)
+        if info["mode"] & 0o170000 == 0o040000:
+            self._desc_add(group, ud=-1)
+        struct.pack_into("<I", self.d, info["off"] + 20,
+                         _VENDOR_FIXED_TIME)  # i_dtime
+        struct.pack_into("<H", self.d, info["off"] + 26, 0)  # i_links
+
+    def remove_tree(self, root: str) -> int:
+        """Remove a file/dir tree bottom-up; returns entries removed."""
+        acc: list[str] = []
+
+        def collect(path: str) -> None:
+            acc.append(path)
+            ino = self.lookup(path)
+            if self._inode(ino)["mode"] & 0o170000 == 0o040000:
+                for _b, _p, eino, _r, name in self._dir_entries(ino):
+                    if eino and name not in (".", ".."):
+                        collect(path + "/" + name)
+
+        collect(root)
+        for path in sorted(acc, key=lambda p: -p.count("/")):
+            parent, name = path.rsplit("/", 1)
+            parent_ino = self.lookup(parent)
+            ino = self._unlink(parent_ino, name)
+            is_dir = self._inode(ino)["mode"] & 0o170000 == 0o040000
+            self._free_inode(ino)
+            if is_dir:
+                poff = self._inode_off(parent_ino)
+                links = struct.unpack_from("<H", self.d, poff + 26)[0]
+                struct.pack_into("<H", self.d, poff + 26, links - 1)
+        return len(acc)
+
+    def finish_deletions(self) -> None:
+        # libext2fs writes bitmaps with padding bits set.
+        for group in self._mod_ib:
+            base = self._desc(group)["ib"] * self.BS
+            for bit in range(self.ipg, self.BS * 8):
+                self.d[base + bit // 8] |= 1 << (bit % 8)
+        for group in self._mod_bb:
+            in_group = min(self.bpg, self.blocks - group * self.bpg)
+            base = self._desc(group)["bb"] * self.BS
+            for bit in range(in_group, self.BS * 8):
+                self.d[base + bit // 8] |= 1 << (bit % 8)
+        free_blocks = sum(self._desc(g)["fb"] for g in range(self.ngroups))
+        free_inodes = sum(self._desc(g)["fi"] for g in range(self.ngroups))
+        struct.pack_into("<I", self.d, 1024 + 12, free_blocks)
+        struct.pack_into("<I", self.d, 1024 + 16, free_inodes)
+        struct.pack_into("<I", self.d, 1024 + 48, _VENDOR_FIXED_TIME)
+        struct.pack_into("<Q", self.d, 1024 + 376,
+                         _VENDOR_KBYTES_WRITTEN)
+        for group in range(self.ngroups):
+            off = self.BS + group * 32
+            desc = bytearray(self.d[off:off + 32])
+            crc = _crc16(0xFFFF, self.uuid)
+            crc = _crc16(crc, struct.pack("<I", group))
+            crc = _crc16(crc, bytes(desc[:30]))
+            struct.pack_into("<H", self.d, off + 30, crc)
+
+    def set_selinux_label(self, ino: int, value: str) -> None:
+        off = self._inode_off(ino)
+        raw = self.d[off:off + self.inode_size]
+        extra = struct.unpack_from("<H", raw, 128)[0]
+        hdr = 128 + extra
+        if struct.unpack_from("<I", raw, hdr)[0] != 0xEA020000:
+            raise ValueError("vendor: 想定外のxattr形式です")
+        eoff = hdr + 4
+        name_len, name_idx = raw[eoff], raw[eoff + 1]
+        if name_idx != 6 or bytes(
+                raw[eoff + 16:eoff + 16 + name_len]) != b"selinux":
+            raise ValueError("vendor: 想定外のxattr形式です")
+        entries_end = eoff + 16 + ((name_len + 3) & ~3)
+        if bytes(raw[entries_end:entries_end + 16]) != b"\0" * 16:
+            raise ValueError("vendor: 想定外のxattr形式です")
+        val = value.encode()
+        voff = (self.inode_size - len(val)) & ~3
+        if voff < entries_end + 16:
+            raise ValueError("vendor: xattrの容量が足りません")
+        for i in range(entries_end, self.inode_size):
+            self.d[off + i] = 0
+        self.d[off + voff:off + voff + len(val)] = val
+        struct.pack_into("<H", self.d, off + eoff + 2, voff - eoff)
+        struct.pack_into("<I", self.d, off + eoff + 8, len(val))
+
+
+def _vendor_fstab(text: str) -> str:
+    old = ",forcefdeorfbe=/dev/block/platform/bootdevice/by-name/metadata"
+    if old in text:
+        if text.count(old) != 1:
+            raise ValueError("vendor: fstabの形式が想定と違います")
+        text = text.replace(old, ",formattable")
+    if "forcefdeorfbe" in text or ",formattable" not in text:
+        raise ValueError("vendor: fstabの形式が想定と違います")
+    return text
+
+
+def _vendor_init_rc(content: bytes) -> bytes:
+    # The setprop line an earlier stage added is dead (SELinux
+    # denies it; crypto state comes from system build.prop).
+    content = content.replace(b"    setprop ro.crypto.type none\n", b"", 1)
+    if b"mount_all /vendor/etc/fstab.mt8168" not in content:
+        raise ValueError("vendor: init.rcの形式が想定と違います")
+    return content
+
+
+def _vendor_handheld_xml(text: str) -> str:
+    for feat in ("android.hardware.camera",
+                 "android.hardware.sensor.compass",
+                 "android.hardware.telephony"):
+        text = re.sub(r"[ \t]*<feature name=\"" + re.escape(feat)
+                      + r"\"\s*/>\n", "", text)
+    return text
+
+
+def _vendor_camera_xml(text: str) -> str:
+    return re.sub(r"[ \t]*<feature [^>]*/>\n", "", text)
+
+
+def _vendor_build_prop(text: str) -> str:
+    for old, new in (
+            ("ro.product.board=PixelTouch Next",
+             "ro.product.board=Mefes vanilla"),
+            ("ro.product.vendor.manufacturer=Google",
+             "ro.product.vendor.manufacturer=Mefes"),
+            ("ro.product.vendor.model=PixelTouch Next",
+             "ro.product.vendor.model=Mefes vanilla"),
+            ("ro.product.vendor.brand=google",
+             "ro.product.vendor.brand=Mefes")):
+        if old + "\n" in text:
+            text = text.replace(old + "\n", new + "\n", 1)
+        if new + "\n" not in text:
+            raise ValueError("vendor: build.propの形式が想定と違います")
+    return text
+
+
+def _transform_vendor(data: bytearray) -> None:
+    fs = _VendorExt4(data)
+
+    def edit_text(path: str, fn) -> None:
+        ino = fs.lookup(path)
+        fs.rewrite_file(ino, fn(fs.read_file(ino).decode()).encode())
+
+    # userdata must not be force-encrypted (Mefes runs unencrypted).
+    edit_text("/etc/fstab.mt8168", _vendor_fstab)
+    ino = fs.lookup("/etc/init/hw/init.mt8168.rc")
+    fs.rewrite_file(ino, _vendor_init_rc(fs.read_file(ino)))
+    # Feature declarations for hardware this device does not have.
+    edit_text("/etc/permissions/handheld_core_hardware.xml",
+              _vendor_handheld_xml)
+    edit_text("/etc/permissions/android.hardware.camera.xml",
+              _vendor_camera_xml)
+    edit_text("/build.prop", _vendor_build_prop)
+    for path, append in _VENDOR_SELINUX_APPENDS.items():
+        ino = fs.lookup(path)
+        content = fs.read_file(ino)
+        if append not in content:
+            if not content.endswith(b"\n"):
+                raise ValueError("vendor: SELinuxファイルの形式が想定と違います")
+            content += append
+        fs.rewrite_file(ino, content)
+    removed = 0
+    for root in _VENDOR_REMOVE_ROOTS:
+        if fs.exists(root):
+            removed += fs.remove_tree(root)
+    if removed:
+        fs.finish_deletions()
+    for path in ("/lib/libpq_cust.so", "/lib64/libpq_cust.so"):
+        fs.set_selinux_label(fs.lookup(path),
+                             "u:object_r:same_process_hal_file:s0")
+
+
+def apply_vendor_patch(src: Path, dest: Path) -> Path:
+    """Generate the Mefes vendor from an extracted vendor image.
+
+    The proprietary vendor content comes from the user's own
+    device and is never redistributed; only the transformation
+    rules above are distributed.  Unknown base SHA -> refuse.
+    The result is kept only on an exact target SHA-256 match.
+    """
     data = bytearray(Path(src).read_bytes())
-    base = patch.get("bases", {}).get(hashlib.sha256(bytes(data)).hexdigest())
-    if base is None or len(data) != base.get("size"):
+    if (len(data) != VENDOR_IMAGE_SIZE
+            or hashlib.sha256(bytes(data)).hexdigest()
+            not in VENDOR_BASE_SHA256):
         raise ValueError("vendor: 想定外の素イメージのためパッチを適用できません")
-    for offset, encoded in base["runs"]:
-        chunk = base64.b64decode(encoded)
-        data[offset:offset + len(chunk)] = chunk
-    if hashlib.sha256(bytes(data)).hexdigest() != patch["target_sha256"]:
+    _transform_vendor(data)
+    if hashlib.sha256(bytes(data)).hexdigest() != VENDOR_TARGET_SHA256:
         raise ValueError("vendor: パッチ後のSHA-256が一致しないため破棄しました")
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -274,7 +706,6 @@ def apply_vendor_patch(src: Path, dest: Path, patch_path: Path) -> Path:
     tmp.write_bytes(bytes(data))
     tmp.replace(dest)
     return dest
-
 
 def extracted_image_path(img: ImageEntry, cache_dir: Path) -> Path:
     return Path(cache_dir) / "extracted" / Path(img.file).name
@@ -291,16 +722,19 @@ def resolve_image(manifest: Manifest, img: ImageEntry, base_dir: Path,
     is never returned for flashing.
     """
     bundled = Path(base_dir) / img.file
-    if _file_matches(bundled, img.sha256, img.size):
+    if _file_matches(bundled, img.sha256, img.size,
+                     progress=progress, partition=img.partition):
         return bundled
     cache_dir = Path(cache_dir)
     cached = (extracted_image_path(img, cache_dir)
               if img.source == "device" else cache_dir / Path(img.file).name)
-    if _file_matches(cached, img.sha256, img.size):
+    if _file_matches(cached, img.sha256, img.size,
+                     progress=progress, partition=img.partition):
         return cached
     if img.source == "device":
         patched = cache_dir / Path(img.file).name
-        if _file_matches(patched, img.sha256, img.size):
+        if _file_matches(patched, img.sha256, img.size,
+                         progress=progress, partition=img.partition):
             return patched
     if img.source == "release":
         if fetch:
@@ -309,13 +743,17 @@ def resolve_image(manifest: Manifest, img: ImageEntry, base_dir: Path,
             f"{img.partition}: まだ取得していません (Releaseからダウンロードします)")
     if img.source == "device":
         if cached.is_file():
-            digest = sha256_file(cached)
+            digest = sha256_file(
+                cached,
+                progress=(lambda d, t: progress(
+                    img.partition, d, t, "確認")) if progress else None)
             if digest in [d.lower() for d in img.accepted_extract_sha256]:
-                patch_path = Path(base_dir) / "vendor-patch.json"
-                if img.partition == "vendor" and patch_path.is_file():
+                if img.partition == "vendor":
                     patched = cache_dir / Path(img.file).name
-                    apply_vendor_patch(cached, patched, patch_path)
-                    if _file_matches(patched, img.sha256, img.size):
+                    apply_vendor_patch(cached, patched)
+                    if _file_matches(patched, img.sha256, img.size,
+                                     progress=progress,
+                                     partition=img.partition):
                         return patched
                     raise ValueError(
                         "vendor: パッチ後のSHA-256がmanifestと一致しません")
@@ -350,9 +788,11 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
     dest = extracted_image_path(img, Path(cache_dir))
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    cmd = _adb_cmd(adb, serial, "exec-out", "dd",
-                   f"if=/dev/block/by-name/{img.partition}",
-                   "bs=1048576")
+    # Recovery toybox dd prints its record summary; without the
+    # redirect it lands in the image stream (+95 bytes on boot).
+    cmd = _adb_cmd(adb, serial, "exec-out",
+                   f"dd if=/dev/block/by-name/{img.partition} "
+                   "bs=1048576 2>/dev/null")
     popen = popen or subprocess.Popen
     proc = popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     written = 0
@@ -407,7 +847,7 @@ def root_steps(manifest: Manifest) -> list["Step"]:
         "root化する (Magisk・任意)",
         guidance=(ROOT_WARNING_JA + " "
                   f"Magisk {cfg.get('version', '?')} を公式配布元から取得し"
-                  "SHA-256を照合、端末上でbootをパッチしてbootだけ書き込みます。"
+                  "SHA-256を照合、リカバリで純正bootを取り出して端末上でパッチし、bootだけ書き込みます。"
                   "解除は純正bootの再書き込みです。"),
         kind="root_patch", optional=True,
         params={"version": cfg.get("version", "")})]
@@ -997,13 +1437,7 @@ def build_plan(manifest: Manifest, base_dir: Path, options: InstallOptions,
         steps.append(Step("再起動", fb + ["reboot"], kind="reboot"))
         steps.append(Step(
             "起動待ち＋BCB自動確認/クリア",
-            guidance=(
-                "adbで起動完了 (sys.boot_completed=1) を待つ。"
-                "リカバリに落ちていたら para 先頭2KiBを確認し、"
-                "boot-recovery が残っていれば2048バイトのゼロで上書き、"
-                "sync後に読み戻して先頭2KiB=ゼロ かつ 0x20000 のENV保持を確認して再起動する。"
-                "fastboot erase para は絶対にしない。"
-            ),
+            guidance="起動を待つ。",
             kind="boot_wait",
             params={"clear_bcb": options.clear_bcb, "timeout": 600},
         ))
@@ -1268,8 +1702,7 @@ def resume_advice(data: dict) -> str:
 def restore_guidance() -> str:
     return (
         "ケーブルをつないだまま、同じ設定でもう一度実行してください。"
-        "書き込み済みの部分は同じ内容で上書きされるだけです。\n"
-        "（para は erase しないでください）"
+        "書き込み済みの部分は同じ内容で上書きされるだけです。"
     )
 
 
@@ -1412,15 +1845,26 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
                     ok = False
             elif step.kind == "root_patch":
                 runner = ctx.get("root_runner")
-                if runner is None:
-                    emit("output", "  root化は準備中のため実行しません", i)
-                    ok = False
-                else:
-                    try:
+                try:
+                    if runner is not None:
                         ok = bool(runner(emit=lambda m: emit("output", m, i)))
-                    except Exception as exc:
-                        emit("output", f"  root化に失敗: {exc}", i)
-                        ok = False
+                    else:
+                        ok = run_root_patch(
+                            ctx["manifest"],
+                            adb=ctx.get("adb", "adb"),
+                            fastboot=ctx.get("fastboot", "fastboot"),
+                            serial=ctx.get("serial", ""),
+                            apk_dir=Path(ctx.get("apk_dir") or
+                                         Path(ctx.get("base_dir", ".")) / "apps"),
+                            cache_dir=Path(ctx.get("rom_cache_dir") or
+                                           default_rom_cache_dir(ctx["manifest"])),
+                            emit=lambda m: emit("output", m, i),
+                            should_cancel=should_cancel,
+                            runner=ctx.get("runner"), popen=ctx.get("popen"),
+                            sleep=ctx.get("sleep"))
+                except Exception as exc:
+                    emit("output", f"  root化に失敗: {exc}", i)
+                    ok = False
             else:  # app_fetch / app_prefetch
                 app = ctx["apps_by_id"][step.params["app_id"]]
                 fetcher = ctx.get("fetcher") or fetch_app
@@ -1681,3 +2125,266 @@ def fetch_app(app: AppEntry, apk_dir: Path, emit=lambda m: None,
     emit(f"  公式配布元から取得: {app.url}")
     return download_app(app, apk_dir, progress=progress,
                         timeout=timeout, retries=retries)
+
+
+# ---------------------------------------------------------------- root impl
+MAGISK_PATCH_FILES = {
+    "assets/boot_patch.sh": "boot_patch.sh",
+    "assets/util_functions.sh": "util_functions.sh",
+    "assets/stub.apk": "stub.apk",
+    "lib/arm64-v8a/libmagiskboot.so": "magiskboot",
+    "lib/arm64-v8a/libmagiskinit.so": "magiskinit",
+    "lib/arm64-v8a/libmagisk64.so": "magisk64",
+    "lib/armeabi-v7a/libmagisk32.so": "magisk32",
+    "lib/arm64-v8a/libbusybox.so": "busybox",
+}
+# Flags proven on this device (2026-12-31, Magisk v27.0): legacy SAR
+# (no ramdisk), verity/encryption untouched, no vbmeta flag. The patch
+# runs on booted Android via adb shell, exactly like the Magisk app, so
+# BOOTMODE=true: boot_patch.sh then queries --preinit-device and writes
+# PREINITDEVICE into the ramdisk config. With BOOTMODE=false (recovery)
+# that entry is missing and the app keeps demanding a reflash
+# ("recovery mode cannot get correct device info"); abort would also run
+# recovery_cleanup and unmount /system under the live OS.
+ROOT_PATCH_ENV = ("BOOTMODE=true KEEPVERITY=true KEEPFORCEENCRYPT=true "
+                  "PATCHVBMETAFLAG=false RECOVERYMODE=false LEGACYSAR=true")
+ROOT_REMOTE_DIR = "/data/local/tmp/mefes-root"
+
+
+def magisk_app_entry(manifest: Manifest) -> AppEntry:
+    cfg = manifest.root or {}
+    return AppEntry(
+        id="magisk", name="Magisk", package="com.topjohnwu.magisk",
+        version=str(cfg.get("version", "")), url=str(cfg.get("url", "")),
+        file=f"Magisk-v{cfg.get('version', '?')}.apk",
+        sha256=str(cfg.get("sha256", "")), size=int(cfg.get("size", 0) or 0))
+
+
+def extract_magisk_patch_files(apk: Path, dest_dir: Path) -> list[Path]:
+    """Unpack only the boot-patch payload from the verified Magisk APK."""
+    import zipfile
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = []
+    with zipfile.ZipFile(apk) as zf:
+        names = set(zf.namelist())
+        missing = [n for n in MAGISK_PATCH_FILES if n not in names]
+        if missing:
+            raise ValueError(f"Magisk APKに必要なファイルがありません: {missing}")
+        for src, name in MAGISK_PATCH_FILES.items():
+            dest = dest_dir / name
+            dest.write_bytes(zf.read(src))
+            out.append(dest)
+    return out
+
+
+def _root_run(runner, cmd, timeout=120):
+    run = runner or (lambda c, timeout=timeout: subprocess.run(
+        c, capture_output=True, text=True, timeout=timeout))
+    try:
+        return run(cmd, timeout=timeout)
+    except TypeError:
+        return run(cmd)
+
+
+def _wait_adb_state(adb, serial, want, timeout=180, runner=None, sleep=None,
+                    should_cancel=None):
+    sleep = sleep or time.sleep
+    waited = 0
+    while waited <= timeout:
+        if should_cancel and should_cancel():
+            return False
+        try:
+            r = _root_run(runner, [adb, "devices"], timeout=15)
+            devices = dict(parse_adb_devices(r.stdout or ""))
+        except Exception:
+            devices = {}
+        state = devices.get(serial) if serial else (
+            next(iter(devices.values())) if len(devices) == 1 else None)
+        if state in want:
+            return True
+        sleep(3)
+        waited += 3
+    return False
+
+
+def run_root_patch(manifest: Manifest, adb="adb", fastboot="fastboot",
+                   serial="", apk_dir=Path("apps"), cache_dir=Path("."),
+                   emit=lambda m: None, should_cancel=None,
+                   runner=None, popen=None, sleep=None) -> bool:
+    """Optional Magisk root: stock boot out via recovery, patch on-device,
+    flash boot ONLY, keep stock boot for unroot. Default OFF in the GUI;
+    this runs only on explicit opt-in. Failure is partial success for
+    the OS install (the step is optional), and a failed boot after the
+    flash triggers a best-effort stock-boot restore.
+    """
+    ready, why = root_ready(manifest)
+    if not ready:
+        emit(f"  {why}")
+        return False
+    cfg = manifest.root or {}
+    boot_size = int(cfg.get("boot_size", 0) or 0)
+    stock_sha = str(cfg.get("stock_boot_sha256", "")).lower()
+    root_cache = Path(cache_dir) / "root"
+    root_cache.mkdir(parents=True, exist_ok=True)
+    stock_boot = root_cache / "stock_boot.img"
+    patched_boot = root_cache / "magisk_patched_boot.img"
+
+    def cancelled():
+        return bool(should_cancel and should_cancel())
+
+    # 1. Magisk APK, pinned + SHA verified (bundled copy reused).
+    app = magisk_app_entry(manifest)
+    apk = fetch_app(app, Path(apk_dir), emit=emit)
+    if cancelled():
+        return False
+
+    # 2. Stock boot from the user's own device via recovery (read-only).
+    #    Reuse a cached stock boot only on exact pinned-hash match.
+    if not (stock_sha and _file_matches(stock_boot, stock_sha, boot_size)):
+        emit("  純正bootを取り出すためリカバリへ再起動します")
+        _root_run(runner, _adb_cmd(adb, serial, "reboot", "recovery"),
+                  timeout=30)
+        if not _wait_adb_state(adb, serial, ("recovery",), runner=runner,
+                               sleep=sleep, should_cancel=should_cancel):
+            emit("  リカバリに入れませんでした。root化を中止します")
+            return False
+        img = ImageEntry(partition="boot", file="boot.img",
+                         sha256=stock_sha or "0" * 64, size=boot_size,
+                         source="device")
+        try:
+            got = extract_device_image(adb, img, root_cache,
+                                       serial=serial, popen=popen)
+        except Exception as exc:
+            emit(f"  純正bootを取り出せませんでした: {exc}")
+            _root_run(runner, _adb_cmd(adb, serial, "reboot"), timeout=30)
+            wait_for_boot(adb, serial, emit=emit, should_cancel=should_cancel,
+                          runner=runner, sleep=sleep)
+            return False
+        got.replace(stock_boot)
+        emit("  通常起動へ戻ります")
+        _root_run(runner, _adb_cmd(adb, serial, "reboot"), timeout=30)
+        if not wait_for_boot(adb, serial, emit=emit,
+                             should_cancel=should_cancel,
+                             runner=runner, sleep=sleep):
+            emit("  起動完了を確認できませんでした。root化を中止します")
+            return False
+    digest = sha256_file(stock_boot)
+    if boot_size and stock_boot.stat().st_size != boot_size:
+        emit("  bootのサイズが想定と違います。root化を中止します")
+        return False
+    if stock_sha and digest != stock_sha:
+        emit(f"  bootが想定の純正bootと違います (SHA-256 {digest[:12]}…)。"
+             "既にroot化済みか、別のbootのため中止します")
+        return False
+    emit(f"  純正bootを確認しました (解除用に保持: {stock_boot})")
+    if cancelled():
+        return False
+
+    # 3. Magisk app + on-device patch with the proven flag set.
+    r = _root_run(runner, _adb_cmd(adb, serial, "install", "-r", str(apk)),
+                  timeout=180)
+    if getattr(r, "returncode", 1) != 0:
+        emit(f"  Magiskアプリを入れられませんでした: "
+             f"{(r.stdout or '') + (r.stderr or '')}".strip())
+        return False
+    patch_dir = root_cache / "patch"
+    extract_magisk_patch_files(apk, patch_dir)
+    _root_run(runner, _adb_cmd(adb, serial, "shell", "rm", "-rf",
+                               ROOT_REMOTE_DIR), timeout=30)
+    _root_run(runner, _adb_cmd(adb, serial, "shell", "mkdir", "-p",
+                               ROOT_REMOTE_DIR), timeout=30)
+    for f in sorted(patch_dir.iterdir()):
+        r = _root_run(runner, _adb_cmd(
+            adb, serial, "push", str(f), f"{ROOT_REMOTE_DIR}/{f.name}"),
+            timeout=120)
+        if getattr(r, "returncode", 1) != 0:
+            emit(f"  {f.name} を端末へ送れませんでした")
+            return False
+    r = _root_run(runner, _adb_cmd(
+        adb, serial, "push", str(stock_boot), f"{ROOT_REMOTE_DIR}/boot.img"),
+        timeout=120)
+    if getattr(r, "returncode", 1) != 0:
+        emit("  純正bootを端末へ送れませんでした")
+        return False
+    emit("  端末上でbootをパッチします")
+    cmd = (f"cd {ROOT_REMOTE_DIR} && chmod 755 magiskboot magiskinit "
+           f"magisk64 magisk32 busybox && {ROOT_PATCH_ENV} "
+           f"sh boot_patch.sh boot.img")
+    r = _root_run(runner, _adb_cmd(adb, serial, "shell", cmd), timeout=300)
+    out = (r.stdout or "") + (r.stderr or "")
+    for line in out.splitlines():
+        if line.strip():
+            emit(f"  {line.rstrip()}")
+    if getattr(r, "returncode", 1) != 0 or "Repack to boot image" not in out:
+        emit("  bootのパッチに失敗しました。書き込みはしていません")
+        return False
+    r = _root_run(runner, _adb_cmd(
+        adb, serial, "pull", f"{ROOT_REMOTE_DIR}/new-boot.img",
+        str(patched_boot)), timeout=120)
+    if getattr(r, "returncode", 1) != 0 or not patched_boot.is_file():
+        emit("  パッチ済みbootを取り出せませんでした")
+        return False
+    head = patched_boot.read_bytes()[:8]
+    if head != b"ANDROID!" or (boot_size and
+                               patched_boot.stat().st_size > boot_size):
+        emit("  パッチ済みbootが不正です。書き込みはしていません")
+        return False
+    emit(f"  パッチ済みbootを確認しました "
+         f"(SHA-256 {sha256_file(patched_boot)[:12]}…)")
+    if cancelled():
+        return False
+
+    # 4. Flash boot ONLY, after the same product/unlocked gate.
+    def flash_boot(image: Path) -> bool:
+        info = enter_fastboot(adb, fastboot, expected_serial=serial,
+                              emit=emit, runner=runner, sleep=sleep)
+        if info is None:
+            return False
+        fb = [fastboot, "-s", info.serial]
+        r = _root_run(runner, fb + ["flash", "boot", str(image.resolve())],
+                      timeout=300)
+        out = (r.stdout or "") + (r.stderr or "")
+        for line in out.splitlines():
+            if line.strip():
+                emit(f"  {line.rstrip()}")
+        if getattr(r, "returncode", 1) != 0:
+            return False
+        # fastboot reboot may die with a protocol error as the device
+        # leaves fastboot; boot completion is the judge.
+        _root_run(runner, fb + ["reboot"], timeout=60)
+        return True
+
+    emit("  bootだけ書き込みます (他は触りません)")
+    if not flash_boot(patched_boot):
+        emit("  bootの書き込みに失敗しました")
+        return False
+    if not wait_for_boot(adb, serial, emit=emit, should_cancel=should_cancel,
+                         runner=runner, sleep=sleep):
+        emit("  root化後に起動しません。純正bootへ戻します")
+        if flash_boot(stock_boot) and wait_for_boot(
+                adb, serial, emit=emit, runner=runner, sleep=sleep):
+            emit("  純正bootへ戻して起動を確認しました (rootなし)")
+        else:
+            emit("  純正bootへ戻せませんでした。ケーブルを抜かず、"
+                 "ブートローダーで止めて再試行してください")
+        return False
+
+    # 5. Verify: Magisk daemon answers; su may need an on-screen grant.
+    r = _root_run(runner, _adb_cmd(adb, serial, "shell", "magisk", "-v"),
+                  timeout=30)
+    ver = ((r.stdout or "") + (r.stderr or "")).strip()
+    if ver:
+        emit(f"  Magisk {ver} が動いています")
+    try:
+        r = _root_run(runner, _adb_cmd(adb, serial, "shell", "su", "-c", "id"),
+                      timeout=30)
+        out = ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception:
+        out = ""
+    if "uid=0" in out:
+        emit("  root確認: uid=0")
+    else:
+        emit("  rootの許可は端末画面で出ます。Magiskを開いて許可してください")
+    emit(f"  root化完了。解除は純正boot ({stock_boot}) の再書き込みです")
+    return True

@@ -14,3 +14,6 @@ backup-wizard/
 .pytest_cache/
 mefes-install-journal.json
 mefes-install.log
+backup-*/
+.winbuild/
+*.bak-*

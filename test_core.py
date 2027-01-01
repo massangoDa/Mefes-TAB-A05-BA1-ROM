@@ -94,13 +94,13 @@ class ParseTest(unittest.TestCase):
 
 
 class BootWaitTest(unittest.TestCase):
-    def test_manifest_urls_and_avb40(self):
+    def test_manifest_urls_and_avb42(self):
         apps = core.load_apps(HERE / "manifest.json")
         self.assertTrue(all(a.url.startswith("https://") for a in apps))
         m = core.Manifest.load(HERE / "manifest.json")
-        self.assertIn("avb40", m.version)
+        self.assertIn("avb42", m.version)
         sys_img = [i for i in m.images if i.partition == "system"][0]
-        self.assertTrue(sys_img.sha256.startswith("bac5eac9"))
+        self.assertTrue(sys_img.sha256.startswith("a4daef4d"))
 
     def test_parse_bcb(self):
         head = b"boot-recovery\x00" + b"\x00" * 50 + b"recovery\n--reason=x\x00"
@@ -454,7 +454,7 @@ class P0JournalTest(unittest.TestCase):
             advice = core.resume_advice(data)
             self.assertIn("再試行", advice)
             self.assertIn("vendor", advice)
-            self.assertIn("erase", core.restore_guidance())
+            self.assertNotIn("erase para", core.restore_guidance())
             core.finish_journal(jp, "completed")
             self.assertIsNone(core.incomplete_journal(base))
 

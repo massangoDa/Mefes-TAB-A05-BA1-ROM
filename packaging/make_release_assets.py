@@ -6,7 +6,7 @@ SHA256SUMS.txt into the output dir. Does not copy or upload images.
 Refuses forbidden redistributable names (platform-tools/drivers).
 """
 from __future__ import annotations
-import argparse, json, sys
+import argparse, json, shutil, sys
 from pathlib import Path
 
 FORBIDDEN = ("platform-tools", "usb_driver", "adb", "fastboot")
@@ -32,6 +32,19 @@ def main() -> int:
         image["url"] = (f"https://github.com/{args.repo}/releases/download/"
                         f"{args.tag}/{name}")
         sums.append(f"{image['sha256']}  {name}")
+    # License material that must travel with the Release assets
+    # (WebView APK is GPL-3.0 modified redistribution; system.img
+    # carries GPL components). See NOTICE.md / WEBVIEW-REPACK.md.
+    installer = Path(__file__).resolve().parent.parent
+    for name in ("NOTICE.md", "SYSTEM-LICENSES.md",
+                 "WEBVIEW-REPACK.md"):
+        src = installer / name
+        if src.is_file():
+            shutil.copy2(src, out / name)
+    licenses = installer / "licenses"
+    if licenses.is_dir():
+        shutil.copytree(licenses, out / "licenses",
+                        dirs_exist_ok=True)
     (out / "release-manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")

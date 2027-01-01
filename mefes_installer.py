@@ -19,10 +19,12 @@ import math
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import installer_core as core
+import ui_theme
 from drivers import artifacts, linux_udev, platform_support, windows_drivers
 
 # Frozen onedir: __file__ points into _internal/, so the manifest and
@@ -32,6 +34,22 @@ HERE = platform_support.installer_base_dir()
 
 DO_NOT_TOUCH_TEXT = (
     "100%になるまで、チャレンジタッチには触らないでください。")
+
+
+def confirm_dialog_text(first, wipe, root):
+    """Final confirmation: a few lines, nothing else."""
+    if first:
+        lines = ["初回インストールです。データは全部消えます。"]
+    elif wipe:
+        lines = ["アップデートです。データは全部消えます。"]
+    else:
+        lines = ["アップデートです。データは残ります。"]
+    if root:
+        lines.append("root化します。セキュリティは下がります。")
+    lines.append(DO_NOT_TOUCH_TEXT)
+    lines.append("続けますか？")
+    return "\n".join(lines)
+
 
 # Lines the GUI log does not need: command echoes, raw fastboot
 # chatter, repeated waits, and details already shown elsewhere in
@@ -67,6 +85,10 @@ def display_log_lines(text):
         # Device state is already in the device card; only a
         # detection failure is news.
         if stripped.startswith("[device]") and "失敗" not in stripped:
+            continue
+        if line[:1] in (" ", "\t") and not any(
+                word in stripped
+                for word in ("失敗", "エラー", "起動完了", "中止")):
             continue
         kept.append(line.rstrip())
     return kept
@@ -371,11 +393,14 @@ def run_gui(args) -> int:
             QApplication, QButtonGroup, QCheckBox, QDialog, QGraphicsDropShadowEffect,
             QGroupBox, QHBoxLayout, QLabel,
             QFileDialog, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
-            QPushButton, QRadioButton, QScrollArea, QVBoxLayout, QWidget,
+            QPushButton, QRadioButton, QScrollArea, QSizePolicy,
+            QVBoxLayout, QWidget,
         )
     except ImportError:
         print("PySide6 がありません: pip install PySide6", file=sys.stderr)
         return 2
+
+    from done_banner import DoneBanner
 
     manifest_path = Path(args.manifest)
     manifest, apps = load_all(manifest_path)
@@ -434,18 +459,16 @@ def run_gui(args) -> int:
             layout.setContentsMargins(24, 20, 24, 20)
             layout.setSpacing(8)
             self.step_label = QLabel("")
-            self.step_label.setStyleSheet(
-                "color:#0369a1;font-weight:bold")
+            self.step_label.setObjectName("note")
             layout.addWidget(self.step_label)
             self.title_label = QLabel("")
             self.title_label.setWordWrap(True)
             self.title_label.setStyleSheet(
-                "font-size:22px;font-weight:bold;color:#1d3557")
+                "font-size:20px;font-weight:bold")
             layout.addWidget(self.title_label)
             self.instruction_label = QLabel("")
             self.instruction_label.setWordWrap(True)
-            self.instruction_label.setStyleSheet(
-                "font-size:15px;color:#1d3557")
+            self.instruction_label.setStyleSheet("font-size:15px")
             layout.addWidget(self.instruction_label)
             self.ack_check = QCheckBox(
                 "上の内容を理解しました（データが全部消えます）")
@@ -453,7 +476,7 @@ def run_gui(args) -> int:
             layout.addWidget(self.ack_check)
             self.status_label = QLabel("")
             self.status_label.setWordWrap(True)
-            self.status_label.setStyleSheet("color:#0369a1")
+            self.status_label.setObjectName("note")
             layout.addWidget(self.status_label)
             layout.addStretch(1)
             row = QHBoxLayout()
@@ -470,22 +493,6 @@ def run_gui(args) -> int:
             self.primary_btn.clicked.connect(self._primary)
             row.addWidget(self.primary_btn)
             layout.addLayout(row)
-            self.setStyleSheet(
-                "QDialog{background:#f2f7ff} "
-                "QLabel,QCheckBox{color:#1d3557} "
-                "QRadioButton{padding:4px 6px;border-radius:8px} "
-                "QRadioButton:checked{background:#ffedd5;"
-                "font-weight:bold;color:#9a3412} "
-                "QPushButton{background:#e0f2fe;color:#075985;"
-                "border:1px solid #7dd3fc;border-radius:10px;"
-                "padding:8px 14px} "
-                "QPushButton:hover{background:#bae6fd} "
-                "QPushButton#primary{background:#0284c7;color:#ffffff;"
-                "border:1px solid #0284c7;font-weight:bold;"
-                "padding:10px 22px} "
-                "QPushButton#primary:hover{background:#0369a1} "
-                "QPushButton:disabled{color:#94a3b8;"
-                "border-color:#dbe7f3;background:#f1f5f9}")
             self.timer = QTimer(self)
             self.timer.setInterval(1500)
             self.timer.timeout.connect(self._poll)
@@ -700,6 +707,8 @@ def run_gui(args) -> int:
 
     class Window(QMainWindow):
         auto_detected = Signal(object)
+        verify_done = Signal(object)
+        verify_progress = Signal(object)
 
         def __init__(self, auto_detect=True):
             super().__init__()
@@ -710,6 +719,9 @@ def run_gui(args) -> int:
             self.tools = None
             self.os_name = platform_support.detect_os()
             self.verified = False
+            self.verifying = False
+            self.verify_done.connect(self._on_verified)
+            self.verify_progress.connect(self._on_verify_progress)
             self.thread = None
             self.worker = None
             self._auto_detect_enabled = auto_detect
@@ -717,7 +729,6 @@ def run_gui(args) -> int:
             self._detect_signature = None
             self._auto_tools_failed = False
             self._data_before_first = True
-            self._targets_before_first = (True, True)
 
             root = QWidget()
             # Left: main flow. Right: options panel, always shown
@@ -751,6 +762,7 @@ def run_gui(args) -> int:
 
             # 1. device
             box = QGroupBox("1. 端末をつなぐ")
+            self.step_boxes = [(box, box.title())]
             v = QVBoxLayout(box)
             self.device_label = QLabel(
                 "端末を探しています…\nUSBケーブルでつないでください。"
@@ -773,11 +785,17 @@ def run_gui(args) -> int:
 
             # 2. package
             box = QGroupBox("2. ファイルを確認する")
+            self.step_boxes.append((box, box.title()))
             v = QVBoxLayout(box)
             self.pkg_label = QLabel("まだ確認していません。")
             self.pkg_label.setWordWrap(True)
             self.pkg_label.setMinimumHeight(30)
             v.addWidget(self.pkg_label)
+            self.pkg_progress = QProgressBar()
+            self.pkg_progress.setFormat("%p%")
+            self.pkg_progress.setMaximumHeight(20)
+            self.pkg_progress.setVisible(False)
+            v.addWidget(self.pkg_progress)
             btn = QPushButton("ファイルを確認する")
             btn.setObjectName("step")
             self.verify_btn = btn
@@ -793,6 +811,8 @@ def run_gui(args) -> int:
             options_layout.setContentsMargins(0, 0, 0, 0)
             options_layout.setSpacing(12)
             self.options_scroll = QScrollArea()
+            self.options_scroll.setObjectName("side")
+            options_layout.setContentsMargins(16, 0, 16, 12)
             self.options_scroll.setWidgetResizable(True)
             self.options_scroll.setWidget(self.options_panel)
             self.options_scroll.setMinimumWidth(360)
@@ -839,33 +859,14 @@ def run_gui(args) -> int:
                     lambda checked: checked and self.refresh_summary())
             v.addWidget(self.keep_radio)
             v.addWidget(self.wipe_radio)
-            # Write targets normally stay as they are, so they are
-            # folded away until someone asks to change them.
-            self.targets_toggle = QPushButton("書き込むものを変える")
-            self.targets_toggle.setObjectName("quiet")
-            self.targets_toggle.setCheckable(True)
-            self.targets_toggle.toggled.connect(
-                self._set_targets_visible)
-            v.addWidget(self.targets_toggle)
-            self.targets_box = QWidget()
-            targets_layout = QVBoxLayout(self.targets_box)
-            targets_layout.setContentsMargins(0, 0, 0, 0)
-            targets_layout.setSpacing(4)
-            self.targets_box.setVisible(False)
-            v.addWidget(self.targets_box)
-            self.vendor_check = QCheckBox("vendor（端末固有）も書き込む")
-            self.vendor_check.setChecked(True)
-            self.vbmeta_check = QCheckBox("vbmeta（起動確認・純正）も書き込む")
-            self.vbmeta_check.setChecked(True)
+            # Write targets are not a choice: vendor and vbmeta
+            # are always written (see options()), so there is no
+            # button or checkbox for them.  BCB clearing is the
+            # same; the hidden widget only carries its value into
+            # options().
             self.bcb_check = QCheckBox(
                 "再起動の指示を掃除する（BCB・自動）")
             self.bcb_check.setChecked(True)
-            for w in (self.vendor_check, self.vbmeta_check):
-                targets_layout.addWidget(w)
-                w.toggled.connect(self.refresh_summary)
-            # BCB clearing is always on; there is nothing to choose,
-            # so it is not shown.  The widget only carries the value
-            # into options().
             self.bcb_check.setVisible(False)
             self.unlock_btn = QPushButton("ブートローダーをアンロックする…")
             self.unlock_btn.clicked.connect(self.unlock_flow)
@@ -899,13 +900,31 @@ def run_gui(args) -> int:
             # 4. optional apps
             box = QGroupBox("最初から入れるアプリ")
             v = QVBoxLayout(box)
+            v.setSpacing(8)
             self.app_checks: dict[str, QCheckBox] = {}
+            # Short labels: the panel is 360px wide and checkbox
+            # text does not wrap, so long names/notes clip off
+            # the right edge instead of folding.
+            short_labels = {
+                "webview": ("WebView", ""),
+                "aurorastore": ("Aurora Store", "Playストア用"),
+            }
             for app in apps:
-                label = f"{app.name} ({app.size // 1048576}MB)".strip()
-                if app.note:
-                    label += f" — {app.note.split(chr(40))[0].strip()}"
+                name, note = short_labels.get(
+                    app.id,
+                    (app.name,
+                     app.note.split(chr(40))[0].strip() if app.note
+                     else ""))
+                label = f"{name} ({app.size // 1048576}MB)"
+                if note:
+                    label += f" — {note}"
                 check = QCheckBox(label)
+                check.setObjectName("appRow")
                 check.setChecked(app.default_checked)
+                check.setMinimumHeight(46)
+                check.setCursor(Qt.PointingHandCursor)
+                check.setSizePolicy(QSizePolicy.Expanding,
+                                    QSizePolicy.Fixed)
                 check.toggled.connect(self.refresh_summary)
                 self.app_checks[app.id] = check
                 v.addWidget(check)
@@ -913,6 +932,7 @@ def run_gui(args) -> int:
 
             # 5. confirmations
             box = QGroupBox("3. はじめる前の確認")
+            self.step_boxes.append((box, box.title()))
             v = QVBoxLayout(box)
             self.backup_check = QCheckBox(
                 "大事なデータはバックアップ済み（または消えてもよい）")
@@ -926,10 +946,7 @@ def run_gui(args) -> int:
 
             self.choice_label = QLabel("")
             self.choice_label.setWordWrap(True)
-            self.choice_label.setStyleSheet(
-                "background:#fff7ed;border:1px solid #fdba74;"
-                "border-radius:10px;padding:8px 10px;"
-                "color:#9a3412;font-weight:bold")
+            self.choice_label.setObjectName("choice")
             layout.addWidget(self.choice_label)
             row = QHBoxLayout()
             row.setSpacing(8)
@@ -965,12 +982,11 @@ def run_gui(args) -> int:
 
             self.do_not_touch_label = QLabel(DO_NOT_TOUCH_TEXT)
             self.do_not_touch_label.setWordWrap(True)
-            self.do_not_touch_label.setStyleSheet(
-                "background:#fff7ed;border:2px solid #f97316;"
-                "border-radius:10px;padding:9px 12px;"
-                "color:#9a3412;font-weight:bold;font-size:15px")
+            self.do_not_touch_label.setObjectName("warning")
             self.do_not_touch_label.setVisible(False)
             layout.addWidget(self.do_not_touch_label)
+            self.done_banner = DoneBanner()
+            layout.addWidget(self.done_banner)
             self.progress = QProgressBar()
             self.progress.setFormat("%p%")
             self.progress.setMaximumHeight(20)
@@ -999,41 +1015,6 @@ def run_gui(args) -> int:
             if incomplete:
                 self.append_log("[journal] " + core.resume_advice(incomplete))
                 self.append_log("[journal] " + core.restore_guidance())
-            self.setStyleSheet(
-                "QMainWindow{background:#f2f7ff} "
-                "QLabel,QCheckBox,QRadioButton,QGroupBox{color:#1d3557} "
-                "QGroupBox{background:#ffffff;border:1px solid #cfe3f7;"
-                "border-radius:12px;margin-top:12px;padding:10px 10px 6px} "
-                "QGroupBox::title{subcontrol-origin:margin;left:12px;"
-                "color:#0369a1;font-weight:bold} "
-                "QPushButton{background:#e0f2fe;color:#075985;"
-                "border:1px solid #7dd3fc;border-radius:10px;"
-                "padding:7px 12px} "
-                "QPushButton:hover{background:#bae6fd} "
-                "QPushButton:checked{background:#bae6fd} "
-                "QPushButton#primary{background:#0284c7;color:#ffffff;"
-                "border:1px solid #0284c7;font-weight:bold;padding:10px 22px} "
-                "QPushButton#primary:hover{background:#0369a1} "
-                "QPushButton#plan{background:#ffffff;color:#0369a1;"
-                "border:2px solid #0284c7;font-weight:bold;"
-                "padding:10px 12px} "
-                "QPushButton#plan:hover{background:#e0f2fe} "
-                "QPushButton#step{font-weight:bold;padding:9px 12px} "
-                "QPushButton#quiet{background:transparent;color:#64748b;"
-                "border:1px solid #dbe7f3;padding:5px 10px;font-size:12px} "
-                "QPushButton#quiet:hover{background:#e0f2fe;color:#075985} "
-                "QWidget{font-size:13px} "
-                "QPushButton:disabled{color:#94a3b8;border-color:#dbe7f3;"
-                "background:#f1f5f9} "
-                "QPushButton#primary:disabled{background:#cbd5e1;"
-                "border-color:#cbd5e1;color:#64748b} "
-                "QPlainTextEdit{background:#ffffff;color:#334155;"
-                "border:1px solid #cfe3f7;border-radius:10px;"
-                "font-family:monospace} "
-                "QProgressBar{background:#e2e8f0;border:none;"
-                "border-radius:7px;text-align:center;color:#075985} "
-                "QProgressBar::chunk{background:#38bdf8;border-radius:7px} "
-                "QScrollArea{border:none;background:transparent}")
 
         # -- actions ------------------------------------------------------
         PANEL_W = 360
@@ -1056,11 +1037,28 @@ def run_gui(args) -> int:
 
         def _show_running(self, steps):
             self._stop_pulse()
+            self._set_busy(True)
+            self.done_banner.hide()
             self.log_toggle.setChecked(True)
             self.do_not_touch_label.setVisible(True)
             self.progress.setRange(0, len(steps))
             self.progress.setValue(0)
             self.progress.setVisible(True)
+
+        def _set_busy(self, busy):
+            # 書き込み中は設定変更や手動検出をさせない。
+            for w in (self.options_panel, self.detect_btn,
+                      self.verify_btn):
+                w.setEnabled(not busy)
+
+        def closeEvent(self, event):
+            if self.thread is not None and self.thread.isRunning():
+                QMessageBox.warning(
+                    self, "書き込み中です", DO_NOT_TOUCH_TEXT
+                    + "\n終わるまで閉じられません。")
+                event.ignore()
+                return
+            super().closeEvent(event)
 
         def run_steps(self, steps):
             self._show_running(steps)
@@ -1084,12 +1082,6 @@ def run_gui(args) -> int:
         def _set_unlock_label(self, text):
             self.unlock_label.setText(text)
             self.unlock_label.setVisible(bool(text))
-
-        def _set_targets_visible(self, visible):
-            self.targets_box.setVisible(visible)
-            self.targets_toggle.setText(
-                "書き込むものを閉じる" if visible
-                else "書き込むものを変える")
 
         def unlock_flow(self):
             """Guided bootloader unlock."""
@@ -1322,21 +1314,88 @@ def run_gui(args) -> int:
             self.refresh_summary()
 
         def verify(self):
-            self.progress.setRange(0, 0)
-            cache = core.default_rom_cache_dir(manifest)
-            paths, problems = {}, []
-            for img in manifest.images:
-                try:
-                    paths[img.partition] = core.resolve_image(
-                        manifest, img, base_dir, cache, fetch=True)
-                except (FileNotFoundError, ValueError) as exc:
-                    problems.append(str(exc))
-                    self.append_log(f"[verify] {exc}")
-            results = core.verify_package(manifest, base_dir, paths=paths)
-            if problems:
-                results = [r for r in results
-                           if r.partition in paths]
-            self.progress.setRange(0, 100)
+            # 取得とハッシュ計算は時間がかかるので別スレッドで行う。
+            # resolve_image が SHA-256 照合まで済ませるので、ここで
+            # もう一度ハッシュし直さない（以前は二重に計算していた）。
+            if self.verifying:
+                return
+            self.verifying = True
+            self.verified = False
+            self.verify_btn.setEnabled(False)
+            self.pkg_label.setText("確認しています… 0%")
+            self.pkg_progress.setRange(0, 100)
+            self.pkg_progress.setValue(0)
+            self.pkg_progress.setVisible(True)
+            self.refresh_summary()
+
+            sizes = {img.partition: max(img.size, 1)
+                     for img in manifest.images}
+            total_size = sum(sizes.values())
+            fractions = {}
+            last_pct = [-1]
+
+            def progress(partition, done, total, phase):
+                if total:
+                    fractions[partition] = max(
+                        fractions.get(partition, 0.0),
+                        min(done / total, 1.0))
+                pct = int(100 * sum(
+                    fractions.get(p, 0.0) * sizes[p]
+                    for p in sizes) / total_size)
+                if pct != last_pct[0]:
+                    last_pct[0] = pct
+                    self.verify_progress.emit((pct, partition, phase))
+
+            def work():
+                paths, problems = {}, []
+                cache = core.default_rom_cache_dir(manifest)
+
+                def one(img):
+                    try:
+                        return img.partition, core.resolve_image(
+                            manifest, img, base_dir, cache, fetch=True,
+                            progress=progress), None
+                    except (FileNotFoundError, ValueError) as exc:
+                        return img.partition, None, str(exc)
+                    finally:
+                        fractions[img.partition] = 1.0
+
+                # 取得（system）と確認（vendor等）を並列に進める。
+                with ThreadPoolExecutor(
+                        max_workers=max(1, len(manifest.images))) as pool:
+                    for partition, path, problem in pool.map(
+                            one, manifest.images):
+                        if path is not None:
+                            paths[partition] = path
+                        if problem:
+                            problems.append(problem)
+                # resolve 済み = SHA-256 照合済み。再計算しない。
+                results = [
+                    core.VerifyResult(img.partition, paths[img.partition],
+                                      True, "SHA-256 一致")
+                    for img in manifest.images
+                    if img.partition in paths]
+                self.verify_progress.emit((100, "", ""))
+                self.verify_done.emit((problems, results))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def _on_verify_progress(self, event):
+            pct, partition, phase = event
+            self.pkg_progress.setValue(pct)
+            if partition:
+                self.pkg_label.setText(
+                    f"確認しています… {pct}%（{partition}を{phase}中）")
+            else:
+                self.pkg_label.setText(f"確認しています… {pct}%")
+
+        def _on_verified(self, outcome):
+            problems, results = outcome
+            self.verifying = False
+            self.verify_btn.setEnabled(True)
+            self.pkg_progress.setVisible(False)
+            for problem in problems:
+                self.append_log(f"[verify] {problem}")
             self.verified = (len(results) == len(manifest.images)
                              and all(r.ok for r in results))
             for r in results:
@@ -1350,6 +1409,10 @@ def run_gui(args) -> int:
 
         def refresh_summary(self):
             if hasattr(self, "choice_label"):
+                ui_theme.set_flag(
+                    self.choice_label, "danger",
+                    self.first_radio.isChecked()
+                    or self.wipe_radio.isChecked())
                 if self.first_radio.isChecked():
                     self.choice_label.setText(
                         "いまの選択：初回インストール（初期化あり・"
@@ -1367,9 +1430,13 @@ def run_gui(args) -> int:
             self.install_btn.setEnabled(
                 not running and self.device.model_ok and self.verified
                 and checks_ok)
+            done = (self.device.model_ok, self.verified, checks_ok)
+            for (box, title), ok in zip(self.step_boxes, done):
+                box.setTitle(title + ("  ✓" if ok else ""))
+                ui_theme.set_flag(box, "done", bool(ok))
             # The next press pulses; no banner sentence.  While an
             # install runs, nothing pulses.
-            if running:
+            if running or self.verifying:
                 target = None
             elif not self.device.model_ok:
                 # Auto-detection is searching; waiting for the
@@ -1434,21 +1501,11 @@ def run_gui(args) -> int:
                 # under an アップデート（データ保持） label.
                 if self.keep_radio.isEnabled():
                     self._data_before_first = self.keep_radio.isChecked()
-                    self._targets_before_first = (
-                        self.vendor_check.isChecked(),
-                        self.vbmeta_check.isChecked())
                 self.wipe_radio.setChecked(True)
-                for check in (self.vendor_check, self.vbmeta_check,
-                              self.bcb_check):
-                    check.setChecked(True)
-                    check.setEnabled(False)
+                self.bcb_check.setChecked(True)
+                self.bcb_check.setEnabled(False)
                 self.keep_radio.setEnabled(False)
             else:
-                vendor, vbmeta = self._targets_before_first
-                self.vendor_check.setChecked(vendor)
-                self.vbmeta_check.setChecked(vbmeta)
-                for check in (self.vendor_check, self.vbmeta_check):
-                    check.setEnabled(True)
                 # BCB check stays locked ON in both profiles.
                 self.bcb_check.setChecked(True)
                 self.bcb_check.setEnabled(False)
@@ -1463,8 +1520,8 @@ def run_gui(args) -> int:
             first = self.first_radio.isChecked()
             return core.InstallOptions(
                 wipe=first or self.wipe_radio.isChecked(),
-                flash_vendor=self.vendor_check.isChecked(),
-                flash_vbmeta=self.vbmeta_check.isChecked(),
+                flash_vendor=True,
+                flash_vbmeta=True,
                 clear_bcb=self.bcb_check.isChecked(),
                 profile="first" if self.first_radio.isChecked() else "update",
                 root_magisk=(getattr(self, "root_check", None) is not None
@@ -1485,7 +1542,9 @@ def run_gui(args) -> int:
                 # Display only: never download for a plan preview.
                 self.ensure_tools(fetch=False)
             self.append_log("---- 実行内容 ----", raw=True)
-            self.append_log(core.plan_text(self.steps()), raw=True)
+            self.append_log("\n".join(
+                f"{i}. {step.title}"
+                for i, step in enumerate(self.steps(), 1)), raw=True)
 
         def install(self):
             self.log_toggle.setChecked(True)
@@ -1527,20 +1586,12 @@ def run_gui(args) -> int:
                 QMessageBox.warning(self, "まだ実行できません",
                                     "\n".join("・" + p for p in problems))
                 return
-            wipe_note = ("初回インストールです。userdataを初期化します。"
-                         if self.first_radio.isChecked() else
-                         "アップデートです。userdataを初期化します。"
-                         if self.wipe_radio.isChecked()
-                         else "アップデートです。データは残します。")
             answer = QMessageBox.question(
                 self, "本当に書き込みますか",
-                f"{wipe_note}\n任意アプリ: "
-                f"{', '.join(self.selected_apps()) or 'なし'}\n"
-                + ("root化: します (Magisk、bootだけ書き換え)。"
-                   + core.ROOT_WARNING_JA + "\n"
-                   if self.options().root_magisk else "")
-                + "アプリは書き込み前に取得・検証します。\n"
-                + DO_NOT_TOUCH_TEXT + "\n続けますか？")
+                confirm_dialog_text(
+                    first=self.first_radio.isChecked(),
+                    wipe=self.wipe_radio.isChecked(),
+                    root=self.options().root_magisk))
             if answer != QMessageBox.StandardButton.Yes:
                 return
             try:
@@ -1589,9 +1640,12 @@ def run_gui(args) -> int:
                 serial=self.device.serial, include_boot_wait=True,
                 include_fetch=False)
             self.append_log("---- アプリだけ再試行 ----", raw=True)
-            self.append_log(core.plan_text(steps), raw=True)
+            self.append_log("\n".join(
+                f"{i}. {step.title}"
+                for i, step in enumerate(steps, 1)), raw=True)
             self._show_running(steps)
             self.install_btn.setEnabled(False)
+            self.cancel_btn.setVisible(True)
             self.cancel_btn.setEnabled(True)
             context = {"adb": adb,
                        "fastboot": self.tools["fastboot"],
@@ -1627,10 +1681,11 @@ def run_gui(args) -> int:
                 self.progress.setValue(self.progress.maximum())
             self.cancel_btn.setVisible(False)
             self.cancel_btn.setEnabled(False)
-            self.refresh_summary()
             if self.thread:
                 self.thread.quit()
                 self.thread.wait(3000)
+            self._set_busy(False)
+            self.refresh_summary()
             partial = []
             if self.worker:
                 partial = self.worker.context.get("partial_failures") or []
@@ -1651,6 +1706,8 @@ def run_gui(args) -> int:
                     "インストールが最後まで終わりませんでした。\n"
                     + core.restore_guidance()
                     + "\n詳しくは実行ログを見てください。")
+            else:
+                self.done_banner.play()
 
         def cancel(self):
             if self.worker:
@@ -1668,6 +1725,7 @@ def run_gui(args) -> int:
     sys.excepthook = _hook
     app = QApplication(sys.argv)
     app.setApplicationName("Mefes Tools")
+    ui_theme.apply(app)
     window = Window(auto_detect="--smoke" not in sys.argv)
     window.show()
     if "--smoke" in sys.argv:  # headless check: build UI, grab, quit
@@ -1700,6 +1758,15 @@ def run_gui(args) -> int:
                 window.refresh_summary()
                 assert window._pulse_target is window.verify_btn
                 _grab("installer-smoke-device.png")
+                # Verifying state: percent + what is being fetched.
+                window.verifying = True
+                window.pkg_progress.setRange(0, 100)
+                window._on_verify_progress((42, "system", "取得"))
+                window.pkg_progress.setVisible(True)
+                assert window.pkg_progress.value() == 42
+                _grab("installer-smoke-verifying.png")
+                window.verifying = False
+                window.pkg_progress.setVisible(False)
                 window.verified = True
                 window.pkg_label.setText("✓ ファイルを確認しました")
                 window.refresh_summary()
@@ -1721,6 +1788,7 @@ def run_gui(args) -> int:
                 assert bar.value() == bar.maximum(), "log must auto-scroll"
                 _grab("installer-smoke-running.png")
                 window.do_not_touch_label.setVisible(False)
+                window._set_busy(False)
                 window.progress.setVisible(False)
                 window.log_toggle.setChecked(False)
                 window.verified = False

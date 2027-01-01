@@ -70,8 +70,20 @@
    "package": "com.android.webview",
    "sha256": "dad07d8f98aaf7182f581b2184430c6554d0ebf688a0e742403caaf9cc2ab5d8",
    "size": 196282344,
-   "url": "https://github.com/massangoDa/Mefes-TAB-A05-BA1-ROM/releases/download/v3.1-avb40/MefesWebView-153.0.8010.37-arm64.apk",
+   "url": "https://github.com/massangoDa/Mefes-TAB-A05-BA1-ROM/releases/download/v3.3-avb42/MefesWebView-153.0.8010.37-arm64.apk",
    "version": "153.0.8010.37"
+  },
+  {
+   "default_checked": false,
+   "file": "AuroraStore-4.8.6.apk",
+   "id": "aurorastore",
+   "name": "Aurora Store",
+   "note": "Playストアのアプリを入れる (GMS不要)",
+   "package": "com.aurora.store",
+   "sha256": "2d8af441c4c6ba638bd549c281dc8bea04bd8ae8389c916bfb11a92fb7e75045",
+   "size": 10003920,
+   "url": "https://gitlab.com/-/project/6922885/uploads/551ebd2299b8146144a3a3907c46c0ee/AuroraStore-4.8.6.apk",
+   "version": "4.8.6"
   }
  ],
  "images": [
@@ -101,24 +113,26 @@
   {
    "file": "images/system.img",
    "partition": "system",
-   "sha256": "bac5eac9291b2976d24fb1a7ce871c28e86295905dbd4238faa19c3d227991f0",
+   "sha256": "a4daef4d1a6c16b0024585e562c34aa021469fabde70f372be9acbca00def5bb",
    "size": 1413480448,
    "source": "release"
   }
  ],
  "model": "TAB-A05-BA1",
  "name": "Mefes - TAB-A05-BA1 ROM",
- "notes": "Mefes - TAB-A05-BA1 ROM 3.1-avb40: stock vbmeta + vendor-mefes13-v4 + system-mefes13-avb40, verified on-device 2027-01-01 (boot_completed=1, FATAL 0, ANR 0, HOME Lawnchair). Real WebView (Cromite 153 arm64, re-signed to match the system stub) is installed by Mefes Tools as an optional app, default ON; on-boot v9 dexopts it and disables Turbo. system is fetched from the pinned GitHub Release (massangoDa/Mefes-TAB-A05-BA1-ROM); vendor/vbmeta are never redistributed: extracted from the user's device, vendor patched locally (vendor-patch.json, result SHA verified). Root (Magisk v27.0) optional, default OFF.",
+ "notes": "Mefes 3.3-avb42 local GUI package: avb41 + MefesSettings page, self-written keylayout, OFL.txt, version 3.3. Bundled system.img SHA verified by GUI; vendor/vbmeta device-source.",
  "product": "a05ba",
  "release_repo": "massangoDa/Mefes-TAB-A05-BA1-ROM",
- "release_tag": "v3.1-avb40",
+ "release_tag": "v3.3-avb42",
  "root": {
-  "enabled": false,
-  "note": "Magisk v27.0 official APK SHA-256 pinned 2027-01-01; enable only after on-device A/B. Default OFF.",
+  "boot_size": 16777216,
+  "enabled": true,
+  "note": "Magisk v27.0 official APK SHA-256 pinned; on-device A/B passed 2027-01-01 (avb38). Default OFF.",
   "sha256": "f511bd33d3242911d05b0939f910a3133ef2ba0e0ff1e098128f9f3cd0c16610",
   "size": 12498796,
+  "stock_boot_sha256": "e9e355275a315cdcf1d60511d39e93e189637f2109c83a52f12bb53082156a83",
   "url": "https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk",
   "version": "27.0"
  },
- "version": "3.1-avb40"
+ "version": "3.3-avb42"
 }

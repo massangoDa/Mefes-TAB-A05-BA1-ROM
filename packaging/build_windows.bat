@@ -8,10 +8,10 @@ cd /d "%~dp0.."
 py -m PyInstaller --noconfirm packaging\mefes_installer.spec
 if errorlevel 1 exit /b 1
 echo built: dist\MefesInstaller\MefesInstaller.exe
-echo assemble with:
-echo   py packaging\assemble_package.py --os windows ^
-echo     --dist dist\MefesInstaller --out dist\MefesInstaller-windows ^
-echo     --image-map images/system.img=..\system-mefes13-avb19.img ^
-echo     --image-map images/vendor.img=..\vendor-mefes13-v3.img ^
-echo     --image-map images/vbmeta.img=..\..\backup-20261231-1550\partitions\vbmeta.img
+echo assemble the public package with:
+echo   py packaging\assemble_package.py --os windows --no-images ^
+echo     --dist dist\MefesInstaller --out dist\MefesInstaller-windows
+echo (no ROM images: system is downloaded, vendor/vbmeta come from
+echo  the user's device. A local-only full package needs the
+echo  explicit --local-full flag and must never be distributed.)
 endlocal

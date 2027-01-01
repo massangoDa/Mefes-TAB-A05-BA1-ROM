@@ -5,9 +5,14 @@ Layout produced (per OS):
   MefesInstaller-<os>/
     MefesInstaller[.exe] + _internal/   (PyInstaller onedir output)
     manifest.json
-    images/vbmeta.img  images/vendor.img  images/system.img
     apps/               (optional bundled APKs; else fetched+SHA)
     README-crossplatform.md
+
+Public packages carry NO ROM images (--no-images): system is
+downloaded from the Release, vendor/vbmeta come from the user's own
+device (manifest source: "device") and must never be redistributed.
+Bundling device-source images is refused unless --local-full is given
+explicitly; such a package is LOCAL ONLY and gets a warning file.
 
 Deliberately NOT included: Google platform-tools, Google USB driver,
 MediaTek VCOM driver.  The Android SDK License prohibits
@@ -16,12 +21,13 @@ MTK driver is proprietary; the installer fetches pinned official
 copies on first run (drivers/artifacts.py).  Image files are copied
 only after SHA-256 verification against manifest.json.
 
-Usage:
-  python3 packaging/assemble_package.py --os linux \
-      --dist dist/MefesInstaller --images-dir <dir with imgs> \
+Usage (public package):
+  python3 packaging/assemble_package.py --os linux --no-images \
+      --dist dist/MefesInstaller \
       --out dist/MefesInstaller-linux
-Image sources default to the manifest file names; --image-map can
-point each manifest path at a build-tree file, e.g.
+Local-only full package (never distribute; device-source images
+included) additionally needs --local-full and --image-map entries
+pointing each manifest path at a build-tree file, e.g.
   --image-map images/system.img=../system-mefes13-avb19.img
 """
 from __future__ import annotations
@@ -30,6 +36,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -59,6 +66,10 @@ def main() -> int:
                     help="public package: no ROM images "
                          "(system is downloaded, vendor/vbmeta "
                          "come from the user's device)")
+    ap.add_argument("--local-full", action="store_true",
+                    help="LOCAL ONLY: allow bundling device-source "
+                         "images (vendor/vbmeta). The result must "
+                         "never be distributed.")
     args = ap.parse_args()
 
     dist, out = Path(args.dist), Path(args.out)
@@ -82,6 +93,24 @@ def main() -> int:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     image_map = dict(item.split("=", 1) for item in args.image_map)
 
+    # Guard the license rule mechanically: device-source images
+    # (vendor/vbmeta extracted from a stock device) are proprietary
+    # and must not enter a distributable package. Refuse before
+    # touching --out unless the operator explicitly asked for a
+    # local-only full package.
+    if not args.no_images and not args.local_full:
+        device_images = [img.get("file", "?")
+                         for img in manifest.get("images", [])
+                         if img.get("source") == "device"]
+        if device_images:
+            print("refusing to bundle device-source images "
+                  f"{device_images}: they come from the user's own "
+                  "device and must not be redistributed. Use "
+                  "--no-images for a public package, or --local-full "
+                  "for a local-only package that is never shared.",
+                  file=sys.stderr)
+            return 2
+
     if out.exists():
         shutil.rmtree(out)
     shutil.copytree(dist, out)
@@ -89,10 +118,24 @@ def main() -> int:
     readme = Path(__file__).parent / "README-crossplatform.md"
     if readme.is_file():
         shutil.copy2(readme, out / "README-crossplatform.md")
-    for name in ("LICENSE", "NOTICE.md", "README.md"):
+    for name in ("LICENSE", "NOTICE.md", "README.md",
+                 "SYSTEM-LICENSES.md", "WEBVIEW-REPACK.md"):
         src = INSTALLER_DIR / name
         if src.is_file():
             shutil.copy2(src, out / name)
+    # License texts for fetched/redistributed components, plus a
+    # generated index for the binaries actually bundled in dist/.
+    licenses = INSTALLER_DIR / "licenses"
+    if licenses.is_dir():
+        shutil.copytree(licenses, out / "licenses")
+    collect = Path(__file__).parent / "collect_licenses.py"
+    result = subprocess.run(
+        [sys.executable, str(collect), "--dist", str(dist),
+         "--out", str(out / "THIRD-PARTY-LICENSES")])
+    if result.returncode != 0:
+        print("license collection failed; refusing to package",
+              file=sys.stderr)
+        return 2
 
     for image in ([] if args.no_images else manifest.get("images", [])):
         rel = image["file"]
@@ -110,6 +153,16 @@ def main() -> int:
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, dest)
         print(f"image ok: {rel} ({source})")
+
+    if args.local_full and not args.no_images:
+        (out / "LOCAL-ONLY-DO-NOT-DISTRIBUTE.txt").write_text(
+            "LOCAL ONLY - DO NOT DISTRIBUTE\n"
+            "This package bundles device-source images (vendor/vbmeta) "
+            "extracted from a stock device. They are proprietary and "
+            "must never be shared, uploaded, or published.\n",
+            encoding="utf-8")
+        print("WARNING: local-only package with device-source images; "
+              "do not distribute", file=sys.stderr)
 
     (out / "apps").mkdir(exist_ok=True)
     if args.apps_dir:
