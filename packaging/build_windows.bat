@@ -7,10 +7,10 @@ setlocal
 cd /d "%~dp0.."
 py -m PyInstaller --noconfirm packaging\mefes_installer.spec
 if errorlevel 1 exit /b 1
-echo built: dist\MefesInstaller\MefesInstaller.exe
+echo built: dist\Mefes\Mefes.exe
 echo assemble the public package with:
 echo   py packaging\assemble_package.py --os windows --no-images ^
-echo     --dist dist\MefesInstaller --out dist\MefesInstaller-windows
+echo     --dist dist\Mefes --out dist\MefesTools-windows
 echo (no ROM images: system is downloaded, vendor/vbmeta come from
 echo  the user's device. A local-only full package needs the
 echo  explicit --local-full flag and must never be distributed.)

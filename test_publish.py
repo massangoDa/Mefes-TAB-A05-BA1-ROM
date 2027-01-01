@@ -87,7 +87,7 @@ def test_device_image_never_downloaded(tmp_path):
         core.resolve_image(m, img, tmp_path, tmp_path / "cache", fetch=True)
         raise AssertionError("must fail")
     except FileNotFoundError as exc:
-        assert "端末から取り出す" in str(exc)
+        assert "端末から自動で取り出します" in str(exc)
     # Pre-patch extraction: generation from rules in code; unknown base refused, never flashable.
     dest = core.extracted_image_path(img, tmp_path / "cache")
     dest.parent.mkdir(parents=True)

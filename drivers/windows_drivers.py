@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import re
 import subprocess
+
+import hidden_process
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -128,7 +130,7 @@ def parse_pnputil_devices(text: str) -> list[WindowsDevice]:
 
 
 def enum_connected_devices(runner=None) -> list[WindowsDevice]:
-    run = runner or subprocess.run
+    run = runner or hidden_process.run
     result = run(["pnputil", "/enum-devices", "/connected", "/deviceids"],
                  capture_output=True, text=True)
     return parse_pnputil_devices(result.stdout or "")
@@ -231,5 +233,5 @@ MANUAL_FALLBACK_JA = """\
    →「コンピューター上の利用可能なドライバーを選択します」
 5. 「Android Phone」→「Android Bootloader Interface」を選んで次へ
 6. 警告が出たら「はい」
-終わったらインストーラーの「端末を探す」をもう一度押してください。
+終わったらインストーラーが自動で端末を探します。
 ドライバー署名の無効化やZadigでの差し替えは不要です。"""

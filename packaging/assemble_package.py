@@ -2,8 +2,8 @@
 """Assemble a distributable Mefes Installer folder.
 
 Layout produced (per OS):
-  MefesInstaller-<os>/
-    MefesInstaller[.exe] + _internal/   (PyInstaller onedir output)
+  MefesTools-<os>/
+    Mefes[.exe] + _internal/   (PyInstaller onedir output)
     manifest.json
     apps/               (optional bundled APKs; else fetched+SHA)
     README-crossplatform.md
@@ -23,8 +23,8 @@ only after SHA-256 verification against manifest.json.
 
 Usage (public package):
   python3 packaging/assemble_package.py --os linux --no-images \
-      --dist dist/MefesInstaller \
-      --out dist/MefesInstaller-linux
+      --dist dist/Mefes \
+      --out dist/MefesTools-linux
 Local-only full package (never distribute; device-source images
 included) additionally needs --local-full and --image-map entries
 pointing each manifest path at a build-tree file, e.g.
@@ -76,7 +76,7 @@ def main() -> int:
     if not dist.is_dir():
         print(f"dist folder not found: {dist}", file=sys.stderr)
         return 2
-    exe_name = "MefesInstaller.exe" if args.os == "windows" else "MefesInstaller"
+    exe_name = "Mefes.exe" if args.os == "windows" else "Mefes"
     if not (dist / exe_name).is_file():
         print(f"{exe_name} not in {dist} (wrong OS build?)", file=sys.stderr)
         return 2

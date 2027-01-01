@@ -43,13 +43,13 @@ SHA-256を検証してユーザーキャッシュに置きます。
 - ルール導入後は端末を抜き差ししてください。plugdevは再ログイン後に有効になります
   (systemd-logindのuaccessが効く環境では再ログインなしでも使えます)。
 - AppImageではなく onedir フォルダ配布。フォルダごと置いて
-  `MefesInstaller` を実行してください。
+  `Mefes` を実行してください。
 
 ## 配布パッケージの形
 
 ```
-MefesInstaller-<os>/
-  MefesInstaller(.exe) + _internal/
+MefesTools-<os>/
+  Mefes(.exe) + _internal/
   manifest.json
   images/vbmeta.img / vendor.img / system.img
   apps/                  (任意。同梱APKが無ければ取得+SHA検証)

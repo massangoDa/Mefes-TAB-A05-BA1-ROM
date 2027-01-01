@@ -16,13 +16,13 @@ from __future__ import annotations
 import argparse
 import getpass
 import math
-import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hidden_process
 import installer_core as core
 import ui_theme
 from drivers import artifacts, linux_udev, platform_support, windows_drivers
@@ -274,7 +274,7 @@ def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
         out(f"ドライバ取得に失敗しました: {exc}")
         out(windows_drivers.MANUAL_FALLBACK_JA)
         return 1
-    run = runner or subprocess.run
+    run = runner or hidden_process.run
     bind = force_bind or windows_drivers.force_bind_google_inf
     failures = []
     for step in plan:
@@ -668,7 +668,7 @@ def run_gui(args) -> int:
 
             def work():
                 try:
-                    r = subprocess.run(argv, capture_output=True,
+                    r = hidden_process.run(argv, capture_output=True,
                                        text=True, timeout=timeout)
                     out = ((r.stdout or "") + (r.stderr or "")).strip()
                     self.action_done.emit((r.returncode, out))
@@ -1346,12 +1346,25 @@ def run_gui(args) -> int:
                     last_pct[0] = pct
                     self.verify_progress.emit((pct, partition, phase))
 
+            if self.tools is None:
+                self.ensure_tools(fetch=True)
+            adb = (self.tools or {}).get("adb", "")
+            serial = self.device.serial if self.device.mode in (
+                "adb", "recovery") else ""
+
             def work():
                 paths, problems = {}, []
                 cache = core.default_rom_cache_dir(manifest)
 
                 def one(img):
                     try:
+                        if img.source == "device":
+                            # Not distributed: pull vendor/vbmeta from
+                            # the connected device automatically.
+                            return img.partition, core.ensure_device_image(
+                                manifest, img, base_dir, cache,
+                                adb=adb, serial=serial,
+                                progress=progress), None
                         return img.partition, core.resolve_image(
                             manifest, img, base_dir, cache, fetch=True,
                             progress=progress), None
@@ -1402,9 +1415,11 @@ def run_gui(args) -> int:
                 self.append_log(f"[verify] {r.partition}: {r.detail} ({r.path.name})")
             self.pkg_label.setText(
                 "✓ ファイルを確認しました" if self.verified
-                else "✕ まだ揃っていません。systemは自動で取得します。"
-                     "vendor/vbmetaは配布していないため、端末から"
-                     "取り出すか同梱ファイルが必要です。詳しくは実行ログへ。")
+                else "✕ まだ揃っていません。端末をUSBでつないで"
+                     "「ファイルを確認する」をもう一度押してください。"
+                     "vendor/vbmetaは端末から自動で取り出します"
+                     "（root化済みかリカバリ状態が必要です）。"
+                     "詳しくは実行ログへ。")
             self.refresh_summary()
 
         def refresh_summary(self):

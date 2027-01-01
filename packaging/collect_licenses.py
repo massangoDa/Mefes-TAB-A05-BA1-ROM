@@ -8,8 +8,8 @@ are listed in INDEX.md as UNMAPPED and make the script exit 1,
 so a new bundled library cannot slip in without a license entry.
 
 Usage:
-  python3 packaging/collect_licenses.py --dist dist/MefesInstaller \
-      --out dist/MefesInstaller-linux/THIRD-PARTY-LICENSES
+  python3 packaging/collect_licenses.py --dist dist/Mefes \
+      --out dist/MefesTools-linux/THIRD-PARTY-LICENSES
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ LICENSES_DIR = INSTALLER_DIR / "licenses"
 
 # (regex on file name, component, license label, text files, source)
 RULES = [
-    (r"^MefesInstaller(\.exe)?$", "Mefes Tools", "MIT",
+    (r"^Mefes(\.exe)?$", "Mefes Tools", "MIT",
      [], "this project (LICENSE)"),
     (r"^(MSVCP|VCRUNTIME)140.*\.dll$",
      "Microsoft Visual C++ runtime",
@@ -169,7 +169,7 @@ BINARY_SUFFIXES = (".so", ".dll", ".pyd", ".exe")
 
 def is_binary(path: Path) -> bool:
     name = path.name
-    if name in ("MefesInstaller", "MefesInstaller.exe",
+    if name in ("Mefes", "Mefes.exe",
                 "base_library.zip"):
         return True
     return any(s in name for s in BINARY_SUFFIXES)

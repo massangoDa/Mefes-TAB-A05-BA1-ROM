@@ -5,10 +5,10 @@
 set -eu
 cd "$(dirname "$0")/.."
 python3 -m PyInstaller --noconfirm packaging/mefes_installer.spec
-echo "built: dist/MefesInstaller/MefesInstaller"
+echo "built: dist/Mefes/Mefes"
 echo "assemble the public package with:"
 echo "  python3 packaging/assemble_package.py --os linux --no-images \\"
-echo "    --dist dist/MefesInstaller --out dist/MefesInstaller-linux"
+echo "    --dist dist/Mefes --out dist/MefesTools-linux"
 echo "(no ROM images: system is downloaded, vendor/vbmeta come from"
 echo " the user's device. A local-only full package needs the"
 echo " explicit --local-full flag and must never be distributed.)"

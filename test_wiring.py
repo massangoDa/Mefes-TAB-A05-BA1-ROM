@@ -4,6 +4,7 @@ No device, no network, no admin, no real driver install.  Everything
 that would fetch, elevate, or execute is injected as a mock.
 """
 import argparse
+import tempfile
 import subprocess
 import unittest
 from pathlib import Path
@@ -267,6 +268,19 @@ class LogFlowTest(unittest.TestCase):
         self.assertIn("self.do_not_touch_label", src)
         self.assertIn('self.progress.setFormat("%p%")', src)
 
+    def test_confirm_dialog_is_short(self):
+        self.assertEqual(
+            gui.confirm_dialog_text(first=True, wipe=True, root=True),
+            "初回インストールです。データは全部消えます。\n"
+            "root化します。セキュリティは下がります。\n"
+            "100%になるまで、チャレンジタッチには触らないでください。\n"
+            "続けますか？")
+        self.assertEqual(
+            gui.confirm_dialog_text(first=False, wipe=False, root=False),
+            "アップデートです。データは残ります。\n"
+            "100%になるまで、チャレンジタッチには触らないでください。\n"
+            "続けますか？")
+
     def test_display_log_drops_redundant_lines(self):
         text = "\n".join([
             "[3/18] systemを書き込む",
@@ -275,6 +289,9 @@ class LogFlowTest(unittest.TestCase):
             "Writing 'system' OKAY [ 2.0s]",
             "Finished. Total time: 3.0s",
             "  起動待ち中… 30秒 (初回起動は数分かかります)",
+            "  起動を待つ。",
+            "  product: a05ba",
+            "  https://example.invalid/app.apk → /cache/app.apk",
             "[device] ✓ 対象端末です",
             "[verify] system: SHA-256 一致 (system.img)",
             "  Findroid: /cache/Findroid.apk (SHA-256照合済み)",
@@ -315,3 +332,109 @@ class AutoDetectTest(unittest.TestCase):
         self.assertIn("if manual and d.mode", src)
         # Smoke runs never auto-detect a real device.
         self.assertIn('Window(auto_detect="--smoke" not in sys.argv)', src)
+
+
+class HiddenProcessTest(unittest.TestCase):
+    """Windows: child consoles must not flash black windows."""
+
+    def test_no_window_kwargs(self):
+        import hidden_process
+        self.assertEqual(hidden_process.no_window_kwargs("nt"),
+                         {"creationflags": 0x08000000})
+        self.assertEqual(hidden_process.no_window_kwargs("posix"), {})
+
+    def test_run_and_popen_pass_create_no_window_on_windows(self):
+        from unittest import mock
+        import hidden_process
+        with mock.patch.object(hidden_process.os, "name", "nt"), \
+                mock.patch.object(hidden_process.subprocess, "run") as run, \
+                mock.patch.object(hidden_process.subprocess, "Popen") as popen:
+            hidden_process.run(["adb", "devices"], capture_output=True)
+            hidden_process.popen(["fastboot", "devices"])
+        self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
+        self.assertEqual(popen.call_args.kwargs["creationflags"], 0x08000000)
+
+    def test_no_direct_subprocess_in_runtime_code(self):
+        # Every runtime child goes through hidden_process; a direct
+        # subprocess.run/Popen would flash a console on Windows.
+        for name in ("installer_core.py", "mefes_installer.py",
+                     "drivers/windows_drivers.py", "drivers/artifacts.py",
+                     "drivers/linux_udev.py"):
+            src = (HERE / name).read_text(encoding="utf-8")
+            self.assertNotIn("subprocess.run(", src, name)
+            self.assertNotIn("subprocess.Popen(", src, name)
+
+
+class DeviceImageExtractTest(unittest.TestCase):
+    """Public package: vendor/vbmeta auto-extract from the device."""
+
+    def _img(self, data):
+        import hashlib
+        return core.ImageEntry(
+            partition="vbmeta", file="images/vbmeta.img",
+            sha256=hashlib.sha256(data).hexdigest(), size=len(data),
+            source="device")
+
+    def test_extract_falls_back_to_magisk_su(self):
+        import io
+        data = b"V" * 4096
+        calls = []
+
+        class Proc:
+            def __init__(self, out, rc):
+                self.stdout = io.BytesIO(out)
+                self.stderr = io.BytesIO(b"")
+                self._rc = rc
+
+            def wait(self):
+                return self._rc
+
+        def fake_popen(cmd, **kw):
+            calls.append(cmd[-1])
+            if cmd[-1].startswith("su -c"):
+                return Proc(data, 0)
+            return Proc(b"", 1)  # plain shell: permission denied
+
+        with tempfile.TemporaryDirectory() as td:
+            import tempfile as _t  # noqa
+            path = core.extract_device_image(
+                "adb", self._img(data), Path(td), serial="S1",
+                popen=fake_popen)
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("su -c", calls[1])
+
+    def test_ensure_extracts_when_missing_then_resolves(self):
+        import hashlib
+        import io
+        data = b"B" * 2048
+        img = self._img(data)
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba",
+                                 [img])
+
+        class Proc:
+            stdout = io.BytesIO(data)
+            stderr = io.BytesIO(b"")
+
+            def wait(self):
+                return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            path = core.ensure_device_image(
+                manifest, img, base, cache, adb="adb", serial="S1",
+                popen=lambda cmd, **kw: Proc())
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(core.sha256_file(path),
+                             hashlib.sha256(data).hexdigest())
+
+    def test_ensure_without_device_says_next_action(self):
+        img = self._img(b"x" * 16)
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba",
+                                 [img])
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(FileNotFoundError) as ctx:
+                core.ensure_device_image(manifest, img, Path(td),
+                                         Path(td) / "c")
+        self.assertIn("ファイルを確認する", str(ctx.exception))

@@ -10,7 +10,7 @@
 # Build (from mefes/installer/):
 #   Linux:   python3 -m PyInstaller packaging/mefes_installer.spec
 #   Windows: py -m PyInstaller packaging\mefes_installer.spec
-# Output: dist/MefesInstaller/  (assemble_package.py adds the rest)
+# Output: dist/Mefes/  (assemble_package.py adds the rest)
 import sys
 from pathlib import Path
 
@@ -21,7 +21,7 @@ a = Analysis(
     pathex=[str(installer_dir)],
     binaries=[],
     datas=[],
-    hiddenimports=["drivers", "drivers.artifacts",
+    hiddenimports=["hidden_process", "drivers", "drivers.artifacts",
                    "drivers.platform_support", "drivers.windows_drivers",
                    "drivers.linux_udev"],
     hookspath=[],
@@ -35,7 +35,9 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="MefesInstaller",
+    name="Mefes",
+    icon=str(installer_dir / "packaging" /
+             ("mefes.ico" if sys.platform == "win32" else "mefes.png")),
     debug=False,
     strip=False,
     upx=False,
@@ -48,5 +50,5 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=False,
-    name="MefesInstaller",
+    name="Mefes",
 )

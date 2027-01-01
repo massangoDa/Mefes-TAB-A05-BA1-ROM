@@ -19,6 +19,8 @@ import re
 import shutil
 import struct
 import subprocess
+
+import hidden_process
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
@@ -763,7 +765,9 @@ def resolve_image(manifest: Manifest, img: ImageEntry, base_dir: Path,
             raise ValueError(
                 f"{img.partition}: 取り出したイメージのSHA-256が想定と違います ({digest})")
         raise FileNotFoundError(
-            f"{img.partition}: 配布していないため、端末から取り出す必要があります")
+            f"{img.partition}: まだありません。端末をUSBでつないで"
+            "「ファイルを確認する」を押すと、端末から自動で取り出します"
+            "（取り出しにはroot化済みかリカバリ状態が必要です）")
     raise FileNotFoundError(f"{img.partition}: ファイルがありません ({bundled})")
 
 
@@ -775,44 +779,76 @@ def resolve_images(manifest: Manifest, base_dir: Path, cache_dir: Path,
 
 
 def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
-                         serial: str = "", popen=None) -> Path:
+                         serial: str = "", popen=None,
+                         progress=None) -> Path:
     """Extract vendor/vbmeta from the user's own device via adb.
 
-    Read-only on the device (dd from by-name). Needs adb root
-    (recovery / Magisk / userdebug); a permission failure is reported
-    plainly and nothing is kept. Size must match the manifest; the
-    SHA-256 is recorded by the caller. Proven route on this unit:
-    Magisk temporary boot gave uid=0 and a full partition backup
-    (2026-12-31); plain shell cannot read block devices.
+    Read-only on the device (dd from by-name).  Plain shell cannot
+    read block devices, so this tries, in order: direct dd (recovery
+    / adb root), then Magisk `su -c dd` (rooted Mefes; the device may
+    show a Magisk permission prompt).  Size must match the manifest;
+    a short/failed read keeps nothing.
     """
     dest = extracted_image_path(img, Path(cache_dir))
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
+    dd = (f"dd if=/dev/block/by-name/{img.partition} "
+          "bs=1048576 2>/dev/null")
     # Recovery toybox dd prints its record summary; without the
     # redirect it lands in the image stream (+95 bytes on boot).
-    cmd = _adb_cmd(adb, serial, "exec-out",
-                   f"dd if=/dev/block/by-name/{img.partition} "
-                   "bs=1048576 2>/dev/null")
-    popen = popen or subprocess.Popen
-    proc = popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    written = 0
-    with tmp.open("wb") as fh:
-        while True:
-            buf = proc.stdout.read(1024 * 256)
-            if not buf:
-                break
-            fh.write(buf)
-            written += len(buf)
-    err = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-    rc = proc.wait()
-    if rc != 0 or (img.size and written != img.size):
-        tmp.unlink(missing_ok=True)
-        raise ValueError(
-            f"{img.partition}を取り出せませんでした (rc={rc}, {written} bytes)。"
-            "adb root が使える状態 (リカバリ/Magisk) で再試行してください。"
-            + (f" {err.strip()}" if err.strip() else ""))
-    tmp.replace(dest)
-    return dest
+    attempts = [dd, f"su -c '{dd}'"]
+    popen = popen or hidden_process.popen
+    last = ""
+    for shell_cmd in attempts:
+        cmd = _adb_cmd(adb, serial, "exec-out", shell_cmd)
+        proc = popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        written = 0
+        with tmp.open("wb") as fh:
+            while True:
+                buf = proc.stdout.read(1024 * 256)
+                if not buf:
+                    break
+                fh.write(buf)
+                written += len(buf)
+                if progress and img.size:
+                    progress(img.partition, written, img.size, "取り出し")
+        err = (proc.stderr.read().decode("utf-8", "replace")
+               if proc.stderr else "")
+        rc = proc.wait()
+        if rc == 0 and (not img.size or written == img.size):
+            tmp.replace(dest)
+            return dest
+        last = f"rc={rc}, {written} bytes" + (f", {err.strip()}" if err.strip() else "")
+    tmp.unlink(missing_ok=True)
+    raise ValueError(
+        f"{img.partition}を端末から取り出せませんでした ({last})。"
+        "端末画面にMagiskの許可が出ていたら許可して、もう一度"
+        "「ファイルを確認する」を押してください。root化していない"
+        "純正状態では取り出せません。")
+
+
+def ensure_device_image(manifest: Manifest, img: ImageEntry,
+                        base_dir: Path, cache_dir: Path,
+                        adb: str = "", serial: str = "",
+                        progress=None, popen=None) -> Path:
+    """Resolve a device-source image, extracting from the connected
+    device automatically when it is not on this PC yet.
+
+    This is the public-package path: vendor/vbmeta are not
+    distributed, so the first verify on a fresh PC pulls them from
+    the user's own device (rooted Mefes via Magisk su, or recovery),
+    then resolve_image SHA-checks / vendor-patches as usual.
+    """
+    try:
+        return resolve_image(manifest, img, base_dir, cache_dir,
+                             progress=progress)
+    except FileNotFoundError:
+        if not adb or not serial:
+            raise
+    extract_device_image(adb, img, cache_dir, serial=serial,
+                         popen=popen, progress=progress)
+    return resolve_image(manifest, img, base_dir, cache_dir,
+                         progress=progress)
 
 
 # ---------------------------------------------------------------- root prep
@@ -889,7 +925,7 @@ class DeviceInfo:
 
 
 def _run(cmd: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    return hidden_process.run(cmd, capture_output=True, text=True, timeout=timeout)
 
 
 def find_tool(name: str, bundled_dir: Path | None = None) -> str | None:
@@ -1480,7 +1516,7 @@ def _adb_cmd(adb, serial, *args):
 
 def read_para_head(adb, serial="", runner=None):
     """Read para head incl. ENV area via adb exec-out (recovery root)."""
-    run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True, timeout=30))
+    run = runner or (lambda cmd: hidden_process.run(cmd, capture_output=True, timeout=30))
     r = run(_adb_cmd(adb, serial, "exec-out", "dd",
                      f"if={PARA_DEVICE}", "bs=1024", "count=129"))
     return r.stdout or b""
@@ -1493,7 +1529,7 @@ def clear_bcb(adb, serial="", emit=lambda m: None, runner=None):
     Returns True only after readback proves head=zero and ENV intact.
     """
     import tempfile
-    run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True,
+    run = runner or (lambda cmd: hidden_process.run(cmd, capture_output=True,
                                                 text=True, timeout=60))
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as fh:
         fh.write(b"\x00" * BCB_SIZE)
@@ -1528,7 +1564,7 @@ def wait_for_boot(adb, serial="", emit=lambda m: None, should_cancel=None,
     """
     import time as _time
     sleep = sleep or _time.sleep
-    run = runner or (lambda cmd: subprocess.run(cmd, capture_output=True,
+    run = runner or (lambda cmd: hidden_process.run(cmd, capture_output=True,
                                                 text=True, timeout=15))
     waited = 0
     recovery_since = None
@@ -1894,7 +1930,7 @@ def execute_plan(steps: list[Step], dry_run: bool = True,
         if dry_run:
             emit("output", "  (dry-run: 実行しません)", i)
             continue
-        popen = ctx.get("popen") or subprocess.Popen
+        popen = ctx.get("popen") or hidden_process.popen
         try:
             proc = popen(step.argv, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -2023,7 +2059,7 @@ def download_app(app: AppEntry, cache_dir: Path, progress=None,
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(
-                app.url, headers={"User-Agent": "MefesInstaller/0.2"})
+                app.url, headers={"User-Agent": "Mefes/0.2"})
             done = 0
             with open_url(req, timeout=timeout) as resp, tmp.open("wb") as fh:
                 total = int(resp.headers.get("Content-Length") or app.size or 0)
@@ -2179,7 +2215,7 @@ def extract_magisk_patch_files(apk: Path, dest_dir: Path) -> list[Path]:
 
 
 def _root_run(runner, cmd, timeout=120):
-    run = runner or (lambda c, timeout=timeout: subprocess.run(
+    run = runner or (lambda c, timeout=timeout: hidden_process.run(
         c, capture_output=True, text=True, timeout=timeout))
     try:
         return run(cmd, timeout=timeout)

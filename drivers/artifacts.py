@@ -17,7 +17,8 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import subprocess
+
+import hidden_process
 import urllib.request
 import zipfile
 from dataclasses import dataclass
@@ -161,7 +162,7 @@ def extract_cab(cab_path: Path, dest_dir: Path, runner=None) -> Path:
     dry-runs never silently pretend it worked.
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    run = runner or subprocess.run
+    run = runner or hidden_process.run
     expand = shutil.which("expand") or r"C:\Windows\System32\expand.exe"
     result = run([expand, "-F:*", str(cab_path), str(dest_dir)],
                  capture_output=True, text=True)

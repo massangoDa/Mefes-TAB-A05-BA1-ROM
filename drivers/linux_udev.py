@@ -13,7 +13,8 @@ try:
 except ImportError:
     grp = None
 import os
-import subprocess
+
+import hidden_process
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,7 +112,7 @@ def install_rules(username: str, runner=None, which=None) -> list[str]:
     """
     import shutil
     import tempfile
-    run = runner or subprocess.run
+    run = runner or hidden_process.run
     find = which or shutil.which
     escalate = ["pkexec"] if find("pkexec") else ["sudo"]
     with tempfile.NamedTemporaryFile(
