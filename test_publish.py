@@ -1,4 +1,5 @@
 """Publish-ready paths: ROM download, device extraction, root prep."""
+import base64
 import hashlib
 import io
 import json
@@ -101,7 +102,8 @@ def test_device_image_never_downloaded(tmp_path):
 
 class _Proc:
     def __init__(self, data, rc=0, err=b""):
-        self.stdout = io.BytesIO(data)
+        # Device side base64-encodes (recovery adbd CRLF-safe).
+        self.stdout = io.BytesIO(base64.b64encode(data))
         self.stderr = io.BytesIO(err)
         self._rc = rc
 

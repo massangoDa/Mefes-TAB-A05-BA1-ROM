@@ -4,6 +4,7 @@ No device, no network, no admin, no real driver install.  Everything
 that would fetch, elevate, or execute is injected as a mock.
 """
 import argparse
+import base64
 import tempfile
 import subprocess
 import unittest
@@ -392,7 +393,7 @@ class DeviceImageExtractTest(unittest.TestCase):
         def fake_popen(cmd, **kw):
             calls.append(cmd[-1])
             if cmd[-1].startswith("su -c"):
-                return Proc(data, 0)
+                return Proc(base64.b64encode(data), 0)
             return Proc(b"", 1)  # plain shell: permission denied
 
         with tempfile.TemporaryDirectory() as td:
@@ -413,7 +414,7 @@ class DeviceImageExtractTest(unittest.TestCase):
                                  [img])
 
         class Proc:
-            stdout = io.BytesIO(data)
+            stdout = io.BytesIO(base64.b64encode(data))
             stderr = io.BytesIO(b"")
 
             def wait(self):
@@ -481,7 +482,7 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 if state["bcb_dirty"]:
                     head[:13] = b"boot-recovery"
                 head[0x20000:0x20006] = b"ENV_v1"
-                return R(bytes(head))
+                return R(base64.b64encode(bytes(head)))
             if "shell" in cmd and any("of=/dev/block" in c for c in cmd):
                 state["bcb_dirty"] = False
                 return R()
@@ -502,9 +503,11 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 if not su_ok:
                     return Proc(b"", 1)
                 part = "vendor" if "by-name/vendor" in shell else "vbmeta"
-                return Proc((b"V" if part == "vendor" else b"B") * 4096)
+                return Proc(base64.b64encode(
+                    (b"V" if part == "vendor" else b"B") * 4096))
             part = "vendor" if "by-name/vendor" in shell else "vbmeta"
-            return Proc((b"V" if part == "vendor" else b"B") * 4096)
+            return Proc(base64.b64encode(
+                (b"V" if part == "vendor" else b"B") * 4096))
 
         return state, cmds, runner, popen
 
@@ -545,6 +548,127 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 popen=popen, runner=runner, sleep=lambda s: None)
             self.assertEqual(set(got), {"vendor", "vbmeta"})
         self.assertFalse(any("reboot" in " ".join(c) for c in cmds))
+
+    def test_adb_visible_auto_poweroff_preloader_no_su(self):
+        # adb sees a Mefes device: still power off automatically
+        # and take the no-Magisk preloader path.
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness(su_ok=True)
+        state["mode"] = "recovery"
+        fb_state = {"in_fastboot": False}
+        sent = []
+        su_calls = []
+
+        class R:
+            def __init__(self, stdout="", rc=0):
+                self.stdout, self.stderr, self.returncode = stdout, "", rc
+
+        def runner2(cmd, timeout=15):
+            if cmd[0] == "fastboot":
+                cmds.append(cmd)
+                if cmd[1:] == ["devices"]:
+                    return R("S1\tfastboot\n" if fb_state["in_fastboot"]
+                             else "")
+                return R()
+            if cmd[-2:] == ["reboot", "-p"]:
+                cmds.append(cmd)
+                return R()
+            return runner(cmd)
+
+        def popen2(cmd, **kw):
+            if cmd[-1].startswith("su -c"):
+                su_calls.append(cmd)
+            return popen(cmd, **kw)
+
+        class FakeBootseq:
+            @staticmethod
+            def find_preloader_ports(runner=None):
+                return ["/dev/ttyACM0"]
+
+            @staticmethod
+            def send_fastboot(port):
+                sent.append(port)
+                fb_state["in_fastboot"] = True
+                return True
+
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb", serial="S1",
+                fastboot="fastboot", device_mode="adb",
+                mefes_version="3.3", status=statuses.append,
+                popen=popen2, runner=runner2, sleep=lambda s: None,
+                bootseq_mod=FakeBootseq)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        flat = [" ".join(c) for c in cmds]
+        self.assertTrue(any(c.endswith("reboot -p") for c in flat))
+        self.assertTrue(sent)
+        self.assertFalse(su_calls)
+        self.assertIn("端末の電源を切ります…", statuses)
+        # USB left plugged in catches the shutdown preloader
+        # window, so no replug prompt when fastboot comes quickly.
+        self.assertIn("そのまま待ってください…", statuses)
+        self.assertNotIn("USBを抜き差ししてください…", statuses)
+        self.assertIn("recoveryに飛ばします…", statuses)
+
+    def test_auto_poweroff_replug_prompt_only_after_wait(self):
+        # If fastboot does not appear during shutdown, only then
+        # ask for a replug (after the 45 s grace period).
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness(su_ok=True)
+        state["mode"] = "recovery"
+        fb_state = {"in_fastboot": False, "sends": 0}
+
+        class R:
+            def __init__(self, stdout="", rc=0):
+                self.stdout, self.stderr, self.returncode = stdout, "", rc
+
+        def runner2(cmd, timeout=15):
+            if cmd[0] == "fastboot":
+                cmds.append(cmd)
+                if cmd[1:] == ["devices"]:
+                    return R("S1\tfastboot\n" if fb_state["in_fastboot"]
+                             else "")
+                return R()
+            if cmd[-2:] == ["reboot", "-p"]:
+                cmds.append(cmd)
+                return R()
+            return runner(cmd)
+
+        class FakeBootseq:
+            @staticmethod
+            def find_preloader_ports(runner=None):
+                return ["/dev/ttyACM0"]
+
+            @staticmethod
+            def send_fastboot(port):
+                fb_state["sends"] += 1
+                # ~0.2 s per loop: fastboot only after >45 s.
+                if fb_state["sends"] > 260:
+                    fb_state["in_fastboot"] = True
+                return True
+
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb", serial="S1",
+                fastboot="fastboot", device_mode="adb",
+                mefes_version="3.3", status=statuses.append,
+                popen=popen, runner=runner2, sleep=lambda s: None,
+                bootseq_mod=FakeBootseq)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        self.assertLess(statuses.index("そのまま待ってください…"),
+                        statuses.index("USBを抜き差ししてください…"))
+        self.assertLess(statuses.index("USBを抜き差ししてください…"),
+                        statuses.index("recoveryに飛ばします…"))
+        self.assertEqual(
+            statuses.count("USBを抜き差ししてください…"), 1)
 
     def test_no_device_says_next_action_on_screen(self):
         imgs = self._imgs()
@@ -619,7 +743,11 @@ class ChunkedExtractTest(unittest.TestCase):
         import io
 
         class Proc:
-            stdout = io.BytesIO(data)
+            # Device side base64-encodes; recovery adbd may then
+            # expand LF to CRLF in the text stream.
+            stdout = io.BytesIO(
+                base64.b64encode(data).replace(b"\n", b"\r\n")
+                if data else data)
             stderr = io.BytesIO(b"")
 
             def wait(self):
@@ -671,3 +799,48 @@ class ChunkedExtractTest(unittest.TestCase):
                        "(rc=0, 504059392/891289600 bytes)"))
         self.assertEqual(msg.count("ファイルを確認する"), 1)
         self.assertIn("USBポートかケーブルを変えて", msg)
+
+    def test_crlf_expanded_stream_still_exact(self):
+        # Real device 2027-01-01: recovery exec-out expanded LF to
+        # CRLF, vbmeta SHA became 599209ab... instead of 575c93b6...
+        # Base64 transfer must reproduce the image byte-exactly,
+        # including LF / CRLF / CR bytes inside the image.
+        import hashlib
+        data = (b"AVB0\n\r\n\r" * 1024)[:8192]
+        img = core.ImageEntry(
+            partition="vbmeta", file="images/vbmeta.img",
+            sha256=hashlib.sha256(data).hexdigest(),
+            size=len(data), source="device")
+        calls = []
+
+        def popen(cmd, **kw):
+            calls.append(cmd[-1])
+            return self._proc(data)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = core.extract_device_image(
+                "adb", img, Path(td), serial="S1", popen=popen,
+                methods=("direct",))
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(core.sha256_file(path), img.sha256)
+        self.assertIn("| base64", calls[0])
+
+    def test_corrupt_cache_is_dropped_and_reextracted(self):
+        import hashlib
+        data = b"B" * 4096
+        img = core.ImageEntry(
+            partition="vbmeta", file="images/vbmeta.img",
+            sha256=hashlib.sha256(data).hexdigest(),
+            size=len(data), source="device")
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba",
+                                 [img])
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            bad = core.extracted_image_path(img, cache)
+            bad.parent.mkdir(parents=True)
+            bad.write_bytes(b"X" * 4096)  # CRLF-mangled old cache
+            path = core.ensure_device_image(
+                manifest, img, base, cache, adb="adb", serial="S1",
+                popen=lambda cmd, **kw: self._proc(data))
+            self.assertEqual(path.read_bytes(), data)

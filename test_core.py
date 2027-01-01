@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import tempfile
@@ -121,7 +122,8 @@ class BootWaitTest(unittest.TestCase):
                 st = "device" if state["rebooted"] else state["mode"]
                 return sp.CompletedProcess(cmd, 0, f"List\nS1\t{st}\n", "")
             if "exec-out" in cmd:
-                return sp.CompletedProcess(cmd, 0, bytes(para), b"")
+                return sp.CompletedProcess(
+                    cmd, 0, base64.b64encode(bytes(para)), b"")
             if "dd" in cmd and "of=" in joined:
                 para[:2048] = b"\x00" * 2048
                 return sp.CompletedProcess(cmd, 0, "", "")

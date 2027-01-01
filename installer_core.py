@@ -12,6 +12,8 @@ Safety rules baked in from real-device findings (2026-12-31):
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import threading
 import json
@@ -763,8 +765,16 @@ def resolve_image(manifest: Manifest, img: ImageEntry, base_dir: Path,
                 raise ValueError(
                     f"{img.partition}: 端末から取り出した素のイメージです。"
                     "Mefes用パッチ適用が未完了のため、このままでは焼けません")
+            # Corrupt / unknown extraction (e.g. CRLF-mangled by an
+            # old build): drop it so the next verify re-extracts
+            # instead of failing on the same cache forever.
+            cached.unlink(missing_ok=True)
             raise ValueError(
-                f"{img.partition}: 取り出したイメージのSHA-256が想定と違います ({digest})")
+                f"{img.partition}: 取り出したイメージのSHA-256が想定と"
+                "違います。壊れたキャッシュを消したので、もう一度"
+                "「ファイルを確認する」を押してください。繰り返す場合は"
+                "端末のバージョンが対応外の可能性があります"
+                f" ({digest})")
         raise FileNotFoundError(
             f"{img.partition}: まだありません。端末をUSBでつないで"
             "「ファイルを確認する」を押すと、端末から自動で取り出します"
@@ -794,6 +804,12 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
     device to end early with rc=0 (504059392 of 891289600 bytes), so
     a short slice is re-fetched instead of failing the whole image.
     Extra trailing padding beyond the manifest size is truncated.
+
+    The dd output is base64-encoded on the device: recovery adbd
+    was observed on a real device (2027-01-01) to expand LF to
+    CRLF in the exec-out stream, shifting the image and changing
+    its SHA-256 (vbmeta 599209ab... instead of 575c93b6...).
+    Base64 text is immune to that conversion.
     """
     dest = extracted_image_path(img, Path(cache_dir))
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -805,10 +821,15 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
     def fetch(shell_cmd: str, want: int) -> tuple[bytes, int, str]:
         cmd = _adb_cmd(adb, serial, "exec-out", shell_cmd)
         proc = popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        data = proc.stdout.read() if proc.stdout else b""
+        raw = proc.stdout.read() if proc.stdout else b""
         err = (proc.stderr.read().decode("utf-8", "replace")
                if proc.stderr else "")
-        return data[:want] if want else data, proc.wait(), err.strip()
+        rc = proc.wait()
+        try:
+            data = base64.b64decode(b"".join(raw.split()), validate=True)
+        except (binascii.Error, ValueError):
+            return b"", rc or 1, err.strip() or "base64 decode failed"
+        return data[:want] if want else data, rc, err.strip()
 
     last = ""
     for method in methods:
@@ -817,7 +838,7 @@ def extract_device_image(adb: str, img: ImageEntry, cache_dir: Path,
             # redirect it lands in the image stream (+95 bytes on boot).
             dd = (f"dd if=/dev/block/by-name/{img.partition} "
                   f"bs={mib} skip={skip_mib} count={count_mib} "
-                  "2>/dev/null")
+                  "2>/dev/null | base64")
             return dd if method == "direct" else f"su -c '{dd}'"
 
         if not img.size:
@@ -872,6 +893,11 @@ def _extract_failure_message(names: str, error: Exception) -> str:
         return (f"{names}の転送が途中で切れました。USBポートか"
                 "ケーブルを変えて、もう一度「ファイルを確認する」を"
                 f"押してください。({text})")
+    if "SHA-256が想定と違います" in text:
+        return (f"{names}の取り出し結果が想定と違いました。"
+                "もう一度「ファイルを確認する」を押してください。"
+                "繰り返す場合は端末のバージョンが対応外の可能性が"
+                f"あります。({text})")
     if "読み取れません" in text:
         return (f"{names}を読み取れませんでした。端末画面で許可が"
                 "出ていたら許可して、もう一度「ファイルを確認する」を"
@@ -894,7 +920,7 @@ def ensure_device_image(manifest: Manifest, img: ImageEntry,
     try:
         return resolve_image(manifest, img, base_dir, cache_dir,
                              progress=progress)
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         if not adb or not serial:
             raise
     extract_device_image(adb, img, cache_dir, serial=serial,
@@ -929,7 +955,9 @@ def _wait_adb_state_early(adb, serial, want, timeout=180, runner=None,
 
 def _extract_via_fastboot(manifest, missing, resolved, base_dir,
                           cache_dir, adb, fastboot, names, progress,
-                          say, popen, run, sleep, bootseq_mod=None):
+                          say, popen, run, sleep, bootseq_mod=None,
+                          prompt="端末の電源を切って、USBをつないでください…",
+                          replug_prompt=None, replug_after=45):
     """Extract vendor/vbmeta with no USB debugging authorization.
 
     Stock / first install: the user powers the device off and plugs
@@ -954,13 +982,23 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
 
     fb_serial = fastboot_serial()
     if not fb_serial:
-        say("端末の電源を切って、USBをつないでください…")
+        say(prompt)
         waited = 0
+        replug_said = False
         while waited <= 180 and not fb_serial:
             for port in bs.find_preloader_ports():
                 bs.send_fastboot(port)
             sleep(0.2)
             waited += 0.2
+            # Auto power-off with USB left plugged in catches the
+            # preloader window during shutdown (confirmed on device
+            # 2027-01-01), so do not ask for a replug up front: the
+            # user replugging early can miss the window.  Only ask
+            # once shutdown plus the window have had ample time.
+            if (replug_prompt and not replug_said
+                    and waited >= replug_after):
+                say(replug_prompt)
+                replug_said = True
             if int(waited * 5) % 5 == 0:
                 fb_serial = fastboot_serial()
         if not fb_serial:
@@ -1049,7 +1087,9 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
         try:
             resolved[img.partition] = resolve_image(
                 manifest, img, base_dir, cache_dir, progress=progress)
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
+            # Missing, or a corrupt extraction cache (resolve_image
+            # already dropped it): re-extract in this same verify.
             missing.append(img)
     if not missing:
         return resolved
@@ -1074,6 +1114,29 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
         raise ValueError(
             f"{names}がまだありません。端末をUSBでつないで、"
             "もう一度「ファイルを確認する」を押してください。")
+    if device_mode == "adb" and fastboot:
+        # Mainline even when adb sees the device: power off
+        # automatically and take the no-Magisk preloader path
+        # (FASTBOOT -> oem reboot-recovery -> extract), so first
+        # install never depends on USB debugging / su.  USB stays
+        # plugged in; the preloader port appears as the device
+        # shuts down, and we are already watching, so the screen
+        # first says to just wait.  Only if fastboot has not
+        # appeared after ample time does it ask for a replug.  Magisk su
+        # below remains only as a fallback if power-off fails.
+        say("端末の電源を切ります…")
+        try:
+            run(_adb_cmd(adb, serial, "reboot", "-p"))
+        except Exception:
+            pass
+        else:
+            return _extract_via_fastboot(
+                manifest, missing, resolved, base_dir, cache_dir,
+                adb=adb, fastboot=fastboot, names=names,
+                progress=progress, say=say, popen=popen, run=run,
+                sleep=sleep, bootseq_mod=bootseq_mod,
+                prompt="そのまま待ってください…",
+                replug_prompt="USBを抜き差ししてください…")
 
     def extract_all(methods):
         for img in missing:
@@ -1804,9 +1867,18 @@ def _adb_cmd(adb, serial, *args):
 def read_para_head(adb, serial="", runner=None):
     """Read para head incl. ENV area via adb exec-out (recovery root)."""
     run = runner or (lambda cmd: hidden_process.run(cmd, capture_output=True, timeout=30))
-    r = run(_adb_cmd(adb, serial, "exec-out", "dd",
-                     f"if={PARA_DEVICE}", "bs=1024", "count=129"))
-    return r.stdout or b""
+    # base64: recovery exec-out expands LF to CRLF (see
+    # extract_device_image), which would shift the ENV offset.
+    r = run(_adb_cmd(adb, serial, "exec-out",
+                     f"dd if={PARA_DEVICE} bs=1024 count=129 "
+                     "2>/dev/null | base64"))
+    raw = r.stdout or b""
+    if isinstance(raw, str):
+        raw = raw.encode()
+    try:
+        return base64.b64decode(b"".join(raw.split()), validate=True)
+    except (binascii.Error, ValueError):
+        return b""
 
 
 def clear_bcb(adb, serial="", emit=lambda m: None, runner=None):
