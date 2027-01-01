@@ -295,7 +295,7 @@ def cli_install_drivers(args, os_name=None, runner=None, fetch=None,
         out("一部失敗しました: " + ", ".join(failures))
         out(windows_drivers.MANUAL_FALLBACK_JA)
         return 1
-    out("ドライバ導入が完了しました。インストーラーに戻って"
+    out("ドライバ導入が完了しました。"
         "インストーラーに戻ると自動で端末を探します。")
     return 0
 
