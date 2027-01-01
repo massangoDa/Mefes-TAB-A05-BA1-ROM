@@ -741,6 +741,92 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                       statuses)
         self.assertIn("recoveryに飛ばします…", statuses)
 
+    def _driver_harness(self, install_result):
+        imgs = self._imgs()
+        manifest = core.Manifest("Mefes", "t", "TAB-A05-BA1", "a05ba", imgs)
+        state, cmds, runner, popen = self._harness()
+        state["mode"] = "recovery"
+        fb_state = {"in_fastboot": False, "driver": False}
+        install_calls = []
+
+        class R:
+            def __init__(self, stdout="", rc=0):
+                self.stdout, self.stderr, self.returncode = stdout, "", rc
+
+        def runner2(cmd, timeout=15):
+            if cmd[0] == "fastboot":
+                cmds.append(cmd)
+                if cmd[1:] == ["devices"]:
+                    return R("S1\tfastboot\n" if fb_state["in_fastboot"]
+                             else "")
+                return R()
+            return runner(cmd)
+
+        class FakeBootseq:
+            @staticmethod
+            def find_preloader_ports(runner=None):
+                return ["COM3"] if fb_state["driver"] else []
+
+            @staticmethod
+            def preloader_without_driver():
+                return not fb_state["driver"]
+
+            @staticmethod
+            def send_fastboot(port):
+                fb_state["in_fastboot"] = True
+                return True
+
+        def install_drivers():
+            install_calls.append(True)
+            if install_result:
+                fb_state["driver"] = True
+            return install_result
+
+        return (imgs, manifest, cmds, runner2, popen, FakeBootseq,
+                install_drivers, install_calls)
+
+    def test_missing_driver_auto_installs_then_extracts(self):
+        # Windows, VCOM driver unbound: verify must run the driver
+        # install itself (UAC), not stop with "install it first".
+        (imgs, manifest, cmds, runner2, popen, FakeBootseq,
+         install_drivers, install_calls) = self._driver_harness(True)
+        statuses = []
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            got = core.ensure_device_images(
+                manifest, imgs, base, cache, adb="adb",
+                fastboot="fastboot", device_mode="none",
+                status=statuses.append, popen=popen, runner=runner2,
+                sleep=lambda s: None, bootseq_mod=FakeBootseq,
+                install_drivers=install_drivers)
+            self.assertEqual(set(got), {"vendor", "vbmeta"})
+        self.assertEqual(len(install_calls), 1)
+        self.assertTrue(any("ドライバを導入しています" in s
+                            for s in statuses))
+        self.assertTrue(any("USBを抜き差ししてください" in s
+                            for s in statuses))
+        self.assertFalse(any("先にやってください" in s
+                             for s in statuses))
+
+    def test_missing_driver_install_failure_says_next_action(self):
+        (imgs, manifest, cmds, runner2, popen, FakeBootseq,
+         install_drivers, install_calls) = self._driver_harness(False)
+        with tempfile.TemporaryDirectory() as td:
+            base, cache = Path(td) / "base", Path(td) / "cache"
+            base.mkdir()
+            with self.assertRaises(ValueError) as ctx:
+                core.ensure_device_images(
+                    manifest, imgs, base, cache, adb="adb",
+                    fastboot="fastboot", device_mode="none",
+                    popen=popen, runner=runner2,
+                    sleep=lambda s: None, bootseq_mod=FakeBootseq,
+                    install_drivers=install_drivers)
+        self.assertEqual(len(install_calls), 1)
+        self.assertIn("管理者権限の許可", str(ctx.exception))
+        self.assertIn("ファイルを確認する", str(ctx.exception))
+        self.assertNotIn("先にやってください", str(ctx.exception))
+
 
 class ChunkedExtractTest(unittest.TestCase):
     """Real device: one 850 MiB exec-out stream ended at 504059392

@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootseq
 import hidden_process
 import installer_core as core
 import ui_theme
@@ -1359,6 +1360,32 @@ def run_gui(args) -> int:
             device_mode = self.device.mode
             mefes_version = self.device.mefes_version
 
+            def install_drivers_cb():
+                # Windows: preloader present but VCOM driver unbound.
+                # Run the driver install automatically (the UAC
+                # prompt is the confirmation), then wait until the
+                # driver binds.  Runs on the verify worker thread;
+                # status goes through the Qt signal.
+                def log(message):
+                    self.verify_status.emit(
+                        str(message).replace("[drivers] ", ""))
+                launched = offer_windows_drivers(
+                    confirm=lambda: True, log=log)
+                if not launched:
+                    return False
+                self.verify_status.emit(
+                    "MediaTekドライバを導入しています…")
+                for _ in range(60):
+                    if bootseq.find_preloader_ports():
+                        return True
+                    if not bootseq.preloader_without_driver():
+                        return True
+                    threading.Event().wait(2)
+                return False
+
+            install_drivers = (install_drivers_cb
+                               if self.os_name == "windows" else None)
+
             def work():
                 paths, problems = {}, []
                 cache = core.default_rom_cache_dir(manifest)
@@ -1379,7 +1406,8 @@ def run_gui(args) -> int:
                             mefes_version=mefes_version,
                             progress=progress,
                             status=lambda m: self.verify_status.emit(m),
-                            fastboot=fastboot)
+                            fastboot=fastboot,
+                            install_drivers=install_drivers)
                         return got, None
                     except (FileNotFoundError, ValueError) as exc:
                         return {}, str(exc)
@@ -1435,9 +1463,9 @@ def run_gui(args) -> int:
             pct, partition, phase = event
             self.pkg_progress.setValue(pct)
             if getattr(self, "_verify_status_text", ""):
-                # recovery抽出などの状態表示を優先する。
-                self.pkg_label.setText(
-                    f"{self._verify_status_text} {pct}%")
+                # 状態表示を優先し、％は付けない（バーで分かる）。
+                # 「…61%」のような表示は意味が取れない。
+                self.pkg_label.setText(self._verify_status_text)
             elif partition:
                 self.pkg_label.setText(
                     f"確認しています… {pct}%（{partition}を{phase}中）")

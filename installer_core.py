@@ -956,6 +956,7 @@ def _wait_adb_state_early(adb, serial, want, timeout=180, runner=None,
 def _extract_via_fastboot(manifest, missing, resolved, base_dir,
                           cache_dir, adb, fastboot, names, progress,
                           say, popen, run, sleep, bootseq_mod=None,
+                          install_drivers=None,
                           prompt="端末の電源を切って、USBをつないでください…",
                           replug_prompt=None, replug_after=45):
     """Extract vendor/vbmeta with no USB debugging authorization.
@@ -989,17 +990,49 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
         started = time.monotonic()
         waited = 0.0
         replug_said = False
-        driver_said = False
+        driver_tried = False
         while waited <= 180 and not fb_serial:
             ports = bs.find_preloader_ports()
             for port in ports:
                 bs.send_fastboot(port)
-            if (not ports and not driver_said
+            if (not ports and not driver_tried
                     and getattr(bs, "preloader_without_driver",
                                 lambda: False)()):
-                say("MediaTekドライバが当たっていません。"
-                    "ドライバ導入を先にやってください…")
-                driver_said = True
+                # Preloader device is present but no COM port is
+                # bound (Windows, VCOM driver missing).  Do not stop
+                # with "install the driver first": run the driver
+                # install (UAC) right here, then keep watching.
+                driver_tried = True
+                if install_drivers is None:
+                    raise ValueError(
+                        "MediaTekドライバが当たっていません。"
+                        "もう一度「ファイルを確認する」を押すと"
+                        "ドライバ導入から自動で進めます。")
+                say("MediaTekドライバを導入しています…"
+                    "管理者権限の許可が出たら許可してください")
+                try:
+                    installed = install_drivers()
+                except Exception as exc:
+                    raise ValueError(
+                        "MediaTekドライバを導入できませんでした。"
+                        "管理者権限の許可が出たら許可して、"
+                        "もう一度「ファイルを確認する」を"
+                        f"押してください。({exc})")
+                if not installed:
+                    raise ValueError(
+                        "MediaTekドライバを導入できませんでした。"
+                        "管理者権限の許可が出たら許可して、"
+                        "もう一度「ファイルを確認する」を"
+                        "押してください。")
+                # The ~3 s preloader window is long gone by now;
+                # a replug re-creates it.  Restart the wait so the
+                # user gets a full window after replugging.
+                say("ドライバを導入しました。"
+                    "USBを抜き差ししてください…")
+                started = time.monotonic()
+                waited = 0.0
+                replug_said = True
+                continue
             sleep(0.2)
             waited = time.monotonic() - started
             # Auto power-off with USB left plugged in catches the
@@ -1077,7 +1110,8 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
                          mefes_version: str = "", progress=None,
                          status=None, popen=None, runner=None,
                          sleep=None, fastboot: str = "",
-                         bootseq_mod=None) -> dict[str, Path]:
+                         bootseq_mod=None,
+                         install_drivers=None) -> dict[str, Path]:
     """Resolve vendor/vbmeta, extracting from the device if missing.
 
     Mainline (first install, stock, no root): reboot the connected
@@ -1121,7 +1155,8 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
             manifest, missing, resolved, base_dir, cache_dir,
             adb=adb, fastboot=fastboot, names=names,
             progress=progress, say=say, popen=popen, run=run,
-            sleep=sleep, bootseq_mod=bootseq_mod)
+            sleep=sleep, bootseq_mod=bootseq_mod,
+            install_drivers=install_drivers)
     if not adb or not serial:
         raise ValueError(
             f"{names}がまだありません。端末をUSBでつないで、"
@@ -1147,6 +1182,7 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
                 adb=adb, fastboot=fastboot, names=names,
                 progress=progress, say=say, popen=popen, run=run,
                 sleep=sleep, bootseq_mod=bootseq_mod,
+                install_drivers=install_drivers,
                 prompt="そのまま待ってください…",
                 replug_prompt="電池の画面のままなら、USBを抜き差ししてください…")
 
