@@ -46,22 +46,62 @@ def _linux_ports() -> list[str]:
     return ports
 
 
+def _windows_preloader_instances():
+    """(port_name or None) per preloader USB instance, via registry.
+
+    Fast (sub-ms) unlike a PowerShell PnP query, which takes seconds
+    per call and cannot catch the ~3 s preloader window when polled
+    (2027-01-01 Windows: device sat on the charging screen while the
+    GUI kept waiting).  An instance with no PortName has no VCOM
+    driver bound.
+    """
+    import winreg
+    found = []
+    for pid in PRELOADER_PIDS:
+        base = (r"SYSTEM\CurrentControlSet\Enum\USB"
+                rf"\VID_{MTK_VID.upper()}&PID_{pid.upper()}")
+        try:
+            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base)
+        except OSError:
+            continue
+        with key:
+            i = 0
+            while True:
+                try:
+                    inst = winreg.EnumKey(key, i)
+                except OSError:
+                    break
+                i += 1
+                port = None
+                try:
+                    with winreg.OpenKey(
+                            key, inst + r"\Device Parameters") as dp:
+                        port, _ = winreg.QueryValueEx(dp, "PortName")
+                except OSError:
+                    pass
+                found.append(port)
+    return found
+
+
 def _windows_ports(runner=None) -> list[str]:
-    """COM ports of MediaTek preloader devices, via PnP query."""
-    run = runner or (lambda cmd: hidden_process.run(
-        cmd, capture_output=True, text=True, timeout=15))
-    ps = ("Get-CimInstance Win32_PnPEntity | Where-Object { "
-          "$_.DeviceID -match 'VID_0E8D&PID_(2000|20FF)' } | "
-          "ForEach-Object { $_.Name }")
+    """COM ports of MediaTek preloader devices (registry, fast)."""
     try:
-        r = run(["powershell", "-NoProfile", "-Command", ps])
-        text = (r.stdout or "") + (r.stderr or "")
+        ports = [p for p in _windows_preloader_instances() if p]
     except Exception:
-        return []
-    return sorted(set(re.findall(r"\(COM(\d+)\)", text)),
-                  key=int) and [f"COM{n}" for n in
-                                sorted(set(re.findall(
-                                    r"\(COM(\d+)\)", text)), key=int)]
+        ports = []
+    return sorted(set(ports),
+                  key=lambda p: int(re.search(r"\d+", p).group()))
+
+
+def preloader_without_driver() -> bool:
+    """Preloader device present on Windows but no VCOM driver bound."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        inst = _windows_preloader_instances()
+    except Exception:
+        return False
+    return bool(inst) and not any(inst)
 
 
 def find_preloader_ports(runner=None) -> list[str]:

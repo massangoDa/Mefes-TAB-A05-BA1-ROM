@@ -983,13 +983,25 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
     fb_serial = fastboot_serial()
     if not fb_serial:
         say(prompt)
-        waited = 0
+        # Real elapsed time, not loop count: on Windows a slow port
+        # scan once made "45 s" take many minutes of wall time while
+        # the device sat on the charging screen.
+        started = time.monotonic()
+        waited = 0.0
         replug_said = False
+        driver_said = False
         while waited <= 180 and not fb_serial:
-            for port in bs.find_preloader_ports():
+            ports = bs.find_preloader_ports()
+            for port in ports:
                 bs.send_fastboot(port)
+            if (not ports and not driver_said
+                    and getattr(bs, "preloader_without_driver",
+                                lambda: False)()):
+                say("MediaTekドライバが当たっていません。"
+                    "ドライバ導入を先にやってください…")
+                driver_said = True
             sleep(0.2)
-            waited += 0.2
+            waited = time.monotonic() - started
             # Auto power-off with USB left plugged in catches the
             # preloader window during shutdown (confirmed on device
             # 2027-01-01), so do not ask for a replug up front: the
@@ -999,7 +1011,7 @@ def _extract_via_fastboot(manifest, missing, resolved, base_dir,
                     and waited >= replug_after):
                 say(replug_prompt)
                 replug_said = True
-            if int(waited * 5) % 5 == 0:
+            if int(waited) != int(waited - 0.2):
                 fb_serial = fastboot_serial()
         if not fb_serial:
             raise ValueError(
@@ -1136,7 +1148,7 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
                 progress=progress, say=say, popen=popen, run=run,
                 sleep=sleep, bootseq_mod=bootseq_mod,
                 prompt="そのまま待ってください…",
-                replug_prompt="USBを抜き差ししてください…")
+                replug_prompt="電池の画面のままなら、USBを抜き差ししてください…")
 
     def extract_all(methods):
         for img in missing:

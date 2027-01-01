@@ -611,7 +611,7 @@ class RecoveryExtractFlowTest(unittest.TestCase):
         # USB left plugged in catches the shutdown preloader
         # window, so no replug prompt when fastboot comes quickly.
         self.assertIn("そのまま待ってください…", statuses)
-        self.assertNotIn("USBを抜き差ししてください…", statuses)
+        self.assertNotIn("電池の画面のままなら、USBを抜き差ししてください…", statuses)
         self.assertIn("recoveryに飛ばします…", statuses)
 
     def test_auto_poweroff_replug_prompt_only_after_wait(self):
@@ -653,22 +653,29 @@ class RecoveryExtractFlowTest(unittest.TestCase):
                 return True
 
         statuses = []
-        with tempfile.TemporaryDirectory() as td:
+        clock = [0.0]
+        real_monotonic = core.time.monotonic
+        core.time.monotonic = lambda: clock[0]
+        try:
+          with tempfile.TemporaryDirectory() as td:
             base, cache = Path(td) / "base", Path(td) / "cache"
             base.mkdir()
             got = core.ensure_device_images(
                 manifest, imgs, base, cache, adb="adb", serial="S1",
                 fastboot="fastboot", device_mode="adb",
                 mefes_version="3.3", status=statuses.append,
-                popen=popen, runner=runner2, sleep=lambda s: None,
+                popen=popen, runner=runner2,
+                sleep=lambda s: clock.__setitem__(0, clock[0] + s),
                 bootseq_mod=FakeBootseq)
             self.assertEqual(set(got), {"vendor", "vbmeta"})
+        finally:
+            core.time.monotonic = real_monotonic
         self.assertLess(statuses.index("そのまま待ってください…"),
-                        statuses.index("USBを抜き差ししてください…"))
-        self.assertLess(statuses.index("USBを抜き差ししてください…"),
+                        statuses.index("電池の画面のままなら、USBを抜き差ししてください…"))
+        self.assertLess(statuses.index("電池の画面のままなら、USBを抜き差ししてください…"),
                         statuses.index("recoveryに飛ばします…"))
         self.assertEqual(
-            statuses.count("USBを抜き差ししてください…"), 1)
+            statuses.count("電池の画面のままなら、USBを抜き差ししてください…"), 1)
 
     def test_no_device_says_next_action_on_screen(self):
         imgs = self._imgs()
@@ -844,3 +851,77 @@ class ChunkedExtractTest(unittest.TestCase):
                 manifest, img, base, cache, adb="adb", serial="S1",
                 popen=lambda cmd, **kw: self._proc(data))
             self.assertEqual(path.read_bytes(), data)
+
+
+class BootseqWindowsTest(unittest.TestCase):
+    """Windows preloader scan must be registry-fast, not PowerShell:
+    a PnP query takes seconds and misses the ~3 s window."""
+
+    def _fake_winreg(self, instances):
+        import types
+        mod = types.ModuleType("winreg")
+        mod.HKEY_LOCAL_MACHINE = object()
+
+        class Key:
+            def __init__(self, path):
+                self.path = path
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def open_key(parent, path):
+            if "Device Parameters" in path:
+                inst = path.split("\\")[0]
+                if instances.get(inst) is None:
+                    raise OSError("no port")
+                return Key(path)
+            if "PID_2000" not in path or not instances:
+                raise OSError("absent")
+            return Key(path)
+
+        def enum_key(key, i):
+            names = list(instances)
+            if i >= len(names):
+                raise OSError("end")
+            return names[i]
+
+        def query(key, name):
+            inst = key.path.split("\\")[0]
+            return instances[inst], 1
+
+        mod.OpenKey, mod.EnumKey, mod.QueryValueEx = (
+            open_key, enum_key, query)
+        return mod
+
+    def test_windows_ports_from_registry(self):
+        import sys
+        import bootseq
+        fake = self._fake_winreg({"inst1": "COM7"})
+        old = sys.modules.get("winreg")
+        sys.modules["winreg"] = fake
+        try:
+            self.assertEqual(bootseq._windows_ports(), ["COM7"])
+            self.assertEqual(
+                bootseq._windows_preloader_instances(), ["COM7"])
+        finally:
+            if old is None:
+                del sys.modules["winreg"]
+            else:
+                sys.modules["winreg"] = old
+
+    def test_windows_no_driver_instance_has_no_port(self):
+        import sys
+        import bootseq
+        fake = self._fake_winreg({"inst1": None})
+        old = sys.modules.get("winreg")
+        sys.modules["winreg"] = fake
+        try:
+            self.assertEqual(bootseq._windows_ports(), [])
+            self.assertEqual(
+                bootseq._windows_preloader_instances(), [None])
+        finally:
+            if old is None:
+                del sys.modules["winreg"]
+            else:
+                sys.modules["winreg"] = old
