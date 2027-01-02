@@ -81,5 +81,6 @@ points and verifies SHA-256 against `manifest.json`:
   `THIRD-PARTY-LICENSES/INDEX.md` in each release package
 
 vendor.img and vbmeta.img contain proprietary binaries and are
-**not distributed** by this project. They are extracted from the
-user's own device or supplied by the user.
+**not distributed** by this project. The installer fetches them
+from the official PixelTouch EOS package, or extracts them from
+the user's own device if that fetch fails.

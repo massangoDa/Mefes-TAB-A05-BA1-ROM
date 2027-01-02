@@ -75,7 +75,7 @@ def test_bundled_image_wins_over_download(tmp_path):
                               fetch=True) == bundled
 
 
-def test_device_image_never_downloaded(tmp_path):
+def test_device_image_not_in_mefes_release(tmp_path):
     img = core.ImageEntry(partition="vendor", file="images/vendor.img",
                           sha256="0" * 64, size=4, source="device",
                           accepted_extract_sha256=[
@@ -296,3 +296,265 @@ def test_sha256_file_memoized(tmp_path):
     second = core.sha256_file(f, progress=lambda d, t: seen.append((d, t)))
     assert first == second
     assert seen == [(f.stat().st_size, f.stat().st_size)]
+
+
+# ------------------------------------------- PixelTouch fetch (2027-01-02)
+# Order: valid cache -> PixelTouch official package (range-fetch
+# only vendor/vbmeta entries) -> device extraction.  Mefes itself
+# distributes neither image.
+
+def _pixeltouch_fixture(tmp_path, vendor_data=None, vbmeta_data=None):
+    import zipfile
+    vendor_data = vendor_data if vendor_data is not None else b"V" * 5000
+    vbmeta_data = vbmeta_data if vbmeta_data is not None else b"B" * 3000
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        # A large unrelated entry: range fetch must not transfer it.
+        import random
+        zf.writestr("Next/files/imgs/system.img",
+                    random.Random(1).randbytes(300000))
+        zf.writestr("Next/files/imgs/vendor.img", vendor_data)
+        zf.writestr("Next/files/imgs/vbmeta.img", vbmeta_data)
+    package = buf.getvalue()
+    entries = {}
+    imgs = []
+    with zipfile.ZipFile(io.BytesIO(package)) as zf:
+        for part, data in (("vendor", vendor_data),
+                           ("vbmeta", vbmeta_data)):
+            info = zf.getinfo(f"Next/files/imgs/{part}.img")
+            digest = hashlib.sha256(data).hexdigest()
+            entries[part] = {
+                "entry": info.filename, "size": info.file_size,
+                "compressed_size": info.compress_size,
+                "sha256": digest}
+            imgs.append(core.ImageEntry(
+                partition=part, file=f"images/{part}.img",
+                sha256=digest, size=len(data), source="device",
+                accepted_extract_sha256=[digest]))
+    manifest = core.Manifest(
+        name="Mefes", version="t", model=core.SUPPORTED_MODEL,
+        product=core.SUPPORTED_PRODUCT, images=imgs)
+    return manifest, imgs, package, entries
+
+
+class _RangeResp(io.BytesIO):
+    def __init__(self, data, status=206, headers=None, url=""):
+        super().__init__(data)
+        self.status = status
+        self.headers = headers or {}
+        self._url = url
+
+    def geturl(self):
+        return self._url
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+def _range_opener(package, calls, redirect=False):
+    def opener(req, timeout=0):
+        calls.append((req.full_url, req.headers.get("Range")))
+        rng = req.headers.get("Range") or ""
+        assert rng.startswith("bytes="), rng
+        start, end = (int(x) for x in rng[6:].split("-"))
+        body = package[start:end + 1]
+        return _RangeResp(
+            body, status=206,
+            headers={"Content-Range":
+                     f"bytes {start}-{end}/{len(package)}",
+                     "Content-Length": str(len(body))},
+            url=("https://release-assets.githubusercontent.com/x"
+                 if redirect else req.full_url))
+    return opener
+
+
+def _fetch_kw(package, entries, opener, **kw):
+    return dict(opener=opener, url="https://example.invalid/pkg.zip",
+                entries=entries, package_size=len(package),
+                package_sha256=hashlib.sha256(package).hexdigest(),
+                **kw)
+
+
+def test_pixeltouch_range_fetch_only_needed_entries(tmp_path):
+    _m, imgs, package, entries = _pixeltouch_fixture(tmp_path)
+    calls, events, statuses, stats = [], [], [], {}
+    got = core.fetch_pixeltouch_images(
+        imgs, tmp_path / "cache",
+        progress=lambda p, d, t, phase: events.append((p, d, t, phase)),
+        status=statuses.append, stats=stats,
+        **_fetch_kw(package, entries, _range_opener(package, calls)))
+    assert got["vendor"].read_bytes() == b"V" * 5000
+    assert got["vbmeta"].read_bytes() == b"B" * 3000
+    # Landed in extracted/ cache, nowhere else.
+    assert got["vendor"] == core.extracted_image_path(
+        imgs[0], tmp_path / "cache")
+    # Transferred far less than the whole package (system entry
+    # alone is ~1 MB raw in the fixture).
+    assert stats["range"] is True
+    assert stats["transferred"] < len(package)
+    assert all(rng for _url, rng in calls)
+    assert any(phase == "取得" for *_x, phase in events)
+    assert any("%" in s for s in statuses)
+
+
+def test_pixeltouch_range_fetch_follows_redirect(tmp_path):
+    # GitHub release assets redirect to signed storage; urllib's
+    # opener follows it, so a different final URL must be accepted
+    # (bytes are pinned by SHA-256, not by final URL).
+    _m, imgs, package, entries = _pixeltouch_fixture(tmp_path)
+    calls = []
+    got = core.fetch_pixeltouch_images(
+        imgs, tmp_path / "cache",
+        **_fetch_kw(package, entries,
+                    _range_opener(package, calls, redirect=True)))
+    assert got["vbmeta"].read_bytes() == b"B" * 3000
+    assert calls and all(
+        url == "https://example.invalid/pkg.zip" for url, _r in calls)
+
+
+def test_pixeltouch_range_ignored_falls_back_to_full(tmp_path):
+    _m, imgs, package, entries = _pixeltouch_fixture(tmp_path)
+    calls = []
+
+    def opener(req, timeout=0):
+        calls.append(req.headers.get("Range"))
+        # Server ignores Range: 200 with the whole package, both
+        # for the range attempt and the deliberate full download.
+        return _RangeResp(package, status=200,
+                          headers={"Content-Length": str(len(package))})
+
+    stats = {}
+    got = core.fetch_pixeltouch_images(
+        imgs, tmp_path / "cache", stats=stats,
+        **_fetch_kw(package, entries, opener))
+    assert got["vendor"].read_bytes() == b"V" * 5000
+    assert stats["range"] is False
+    assert calls[0] and calls[-1] is None  # range try, then full GET
+    # The downloaded package is deleted afterwards.
+    assert not list((tmp_path / "cache").glob("*.part"))
+    assert not list((tmp_path / "cache").glob("pixeltouch-package*"))
+
+
+def test_pixeltouch_404_falls_through_to_device_path(tmp_path):
+    import urllib.error
+    manifest, imgs, package, entries = _pixeltouch_fixture(tmp_path)
+    statuses = []
+
+    def opener(req, timeout=0):
+        raise urllib.error.HTTPError(req.full_url, 404, "gone",
+                                     None, None)
+
+    base = tmp_path / "base"; base.mkdir()
+    try:
+        core.ensure_device_images(
+            manifest, imgs, base, tmp_path / "cache",
+            device_mode="none", adb="", status=statuses.append,
+            pixeltouch_opener=opener, pixeltouch_entries=entries,
+            pixeltouch_url="https://example.invalid/pkg.zip",
+            pixeltouch_package_size=len(package),
+            pixeltouch_package_sha256=hashlib.sha256(
+                package).hexdigest())
+        raise AssertionError("must fall through to device path")
+    except ValueError as exc:
+        # Device-extraction path was reached (it asks for the
+        # device), not a silent network dead end.
+        assert "端末をUSBでつないで" in str(exc)
+    assert any("PixelTouch公式から取得できませんでした" in s
+               and "端末から取り出します" in s for s in statuses)
+
+
+def test_pixeltouch_hash_mismatch_refused_and_falls_back(tmp_path):
+    manifest, imgs, package, entries = _pixeltouch_fixture(tmp_path)
+    # Pin a wrong vendor hash: fetched bytes must be discarded.
+    entries["vendor"] = dict(entries["vendor"], sha256="0" * 64)
+    imgs[0].accepted_extract_sha256 = ["0" * 64]
+    statuses = []
+    base = tmp_path / "base"; base.mkdir()
+    try:
+        core.ensure_device_images(
+            manifest, imgs, base, tmp_path / "cache",
+            device_mode="none", adb="", status=statuses.append,
+            pixeltouch_opener=_range_opener(package, []),
+            pixeltouch_entries=entries,
+            pixeltouch_url="https://example.invalid/pkg.zip",
+            pixeltouch_package_size=len(package),
+            pixeltouch_package_sha256=hashlib.sha256(
+                package).hexdigest())
+        raise AssertionError("must fall through to device path")
+    except ValueError as exc:
+        assert "端末をUSBでつないで" in str(exc)
+    assert any("取得できませんでした" in s for s in statuses)
+    # Unverified vendor bytes were not kept.
+    assert not core.extracted_image_path(
+        imgs[0], tmp_path / "cache").exists()
+    assert not list((tmp_path / "cache").rglob("*.part"))
+
+
+def test_pixeltouch_cache_hit_skips_network(tmp_path):
+    manifest, imgs, package, entries = _pixeltouch_fixture(tmp_path)
+    cache = tmp_path / "cache"
+    for img, data in zip(imgs, (b"V" * 5000, b"B" * 3000)):
+        dest = core.extracted_image_path(img, cache)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+
+    def opener(req, timeout=0):
+        raise AssertionError("network must not be touched on cache hit")
+
+    got = core.fetch_pixeltouch_images(
+        imgs, cache, **_fetch_kw(package, entries, opener))
+    assert got["vendor"].read_bytes() == b"V" * 5000
+    # And through ensure: resolved from cache, no device needed.
+    base = tmp_path / "base"; base.mkdir()
+    resolved = core.ensure_device_images(
+        manifest, imgs, base, cache, device_mode="none", adb="",
+        pixeltouch_opener=opener, pixeltouch_entries=entries,
+        pixeltouch_url="https://example.invalid/pkg.zip",
+        pixeltouch_package_size=len(package),
+        pixeltouch_package_sha256=hashlib.sha256(package).hexdigest())
+    assert set(resolved) == {"vendor", "vbmeta"}
+
+
+def test_pixeltouch_pins_match_real_manifest():
+    here = Path(__file__).parent
+    m = core.Manifest.load(here / "manifest.json")
+    for part in ("vendor", "vbmeta"):
+        img = m.image(part)
+        spec = core.PIXELTOUCH_ENTRIES[part]
+        assert core._pixeltouch_compatible(img)
+        assert spec["size"] == img.size
+        assert spec["sha256"] in img.accepted_extract_sha256
+    # vbmeta: package copy is byte-identical to the manifest
+    # (stock) vbmeta, so no new allowlist entry was invented.
+    assert core.PIXELTOUCH_ENTRIES["vbmeta"]["sha256"] == \
+        m.image("vbmeta").sha256
+    # vendor: package copy is an approved conversion base.
+    assert core.PIXELTOUCH_ENTRIES["vendor"]["sha256"] in \
+        core.VENDOR_BASE_SHA256
+    assert core.PIXELTOUCH_PACKAGE_URL.startswith(
+        "https://github.com/CPadPixelTouch/PixelTouch/releases/"
+        "download/v3.0.0/")
+
+
+def test_tools_version_decoupled_from_rom_cache_and_download():
+    # Tools-only patch release: ROM version/release_tag stay pinned so
+    # existing users keep their rom/<version>/ cache and the system.img
+    # download still points at the v3.3-avb42 assets.
+    here = Path(__file__).parent
+    m = core.Manifest.load(here / "manifest.json")
+    assert m.tools_version == "3.3.1"
+    assert m.version == "3.3-avb42"
+    assert m.release_tag == "v3.3-avb42"
+    assert m.display_version == "3.3.1 (ROM 3.3-avb42)"
+    cache = core.default_rom_cache_dir(m, platform="linux",
+                                       home=Path("/home/x"), environ={})
+    assert cache.parts[-3:] == ("Mefes", "rom", "3.3-avb42")
+    assert core.image_url(m, m.image("system")).endswith(
+        "/releases/download/v3.3-avb42/system.img")
+    # No tools_version -> display falls back to the ROM version.
+    m2 = core.Manifest(name="Mefes", version="1", model=m.model,
+                       product=m.product, images=m.images)
+    assert m2.display_version == "1"

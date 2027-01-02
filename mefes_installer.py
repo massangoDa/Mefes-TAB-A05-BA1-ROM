@@ -426,7 +426,7 @@ def cli_plan(args) -> int:
     options = core.InstallOptions(
         wipe=args.wipe or args.profile == "first", profile=args.profile)
     selected = core.default_selected_apps(apps)
-    print(f"{manifest.name} {manifest.version} / {manifest.model} "
+    print(f"{manifest.name} {manifest.display_version} / {manifest.model} "
           f"/ profile={args.profile}")
     print(f"任意アプリ(既定): {', '.join(selected) or 'なし'}")
     print(core.plan_text(full_plan(manifest, apps, manifest_path.parent,
@@ -854,7 +854,7 @@ def run_gui(args) -> int:
 
         def __init__(self, auto_detect=True):
             super().__init__()
-            self.setWindowTitle(f"Mefes Tools {manifest.version}")
+            self.setWindowTitle(f"Mefes Tools {manifest.display_version}")
             self.resize(936, 640)
             self.setMinimumWidth(430 + 48 + 360)
             self.device = core.DeviceInfo()
@@ -894,7 +894,7 @@ def run_gui(args) -> int:
             layout.setSpacing(12)
             outer.addWidget(main_panel, 1)
             title = QLabel(f"<b><span style='font-size:22px'>Mefes Tools</span></b>"
-                           f" &nbsp;{manifest.version} / {manifest.model} 専用")
+                           f" &nbsp;{manifest.display_version} / {manifest.model} 専用")
             layout.addWidget(title)
             # No guidance banner: the next thing to press pulses
             # gently instead (refresh_summary picks the target).
@@ -1662,10 +1662,9 @@ def run_gui(args) -> int:
                               if i.source != "device"]
 
                 def device_group():
-                    # vendor/vbmetaは配布しない。無ければrecoveryで
-                    # 取り出す（adb接続中は自動再起動、未接続の純正は
-                    # ホーム＋電源の案内を画面に出して待つ）。進捗と
-                    # 案内は画面に出す。
+                    # vendor/vbmetaは配布しない。キャッシュ→
+                    # PixelTouch公式から取得→端末から取り出し、の
+                    # 順で揃える。進捗と案内は画面に出す。
                     try:
                         got = core.ensure_device_images(
                             manifest, device_imgs, base_dir, cache,

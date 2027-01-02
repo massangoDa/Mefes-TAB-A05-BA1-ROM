@@ -50,8 +50,9 @@ class ImageEntry:
     sha256: str
     size: int = 0
     # bundled: next to the installer. release: pinned GitHub Release
-    # download. device: never redistributed; extracted from the
-    # user's own device (vendor/vbmeta contain proprietary binaries).
+    # download. device: never redistributed by Mefes (vendor/vbmeta
+    # contain proprietary binaries); fetched from the official
+    # PixelTouch EOS package, or extracted from the user's device.
     source: str = "bundled"
     url: str = ""
     # SHA-256 values an extracted device image may have before the
@@ -69,7 +70,19 @@ class Manifest:
     notes: str = ""
     release_repo: str = ""   # e.g. owner/Mefes-Tools
     release_tag: str = ""    # pinned tag, never "latest"
+    # Tools-only patch version, decoupled from the ROM version above:
+    # version/release_tag pin the ROM and its cache dir, so a tools-only
+    # fix must not bump them (that would orphan users' ROM cache and
+    # repoint the system.img download). Empty = same as version.
+    tools_version: str = ""
     root: dict = field(default_factory=dict)
+
+    @property
+    def display_version(self) -> str:
+        """Version shown to users: tools patch + ROM it installs."""
+        if self.tools_version and self.tools_version != self.version:
+            return f"{self.tools_version} (ROM {self.version})"
+        return self.version
 
     @classmethod
     def load(cls, path: Path) -> "Manifest":
@@ -104,6 +117,7 @@ class Manifest:
             notes=data.get("notes", ""),
             release_repo=data.get("release_repo", ""),
             release_tag=data.get("release_tag", ""),
+            tools_version=str(data.get("tools_version", "")),
             root=data.get("root", {}) or {},
         )
 
@@ -398,7 +412,7 @@ def download_image(manifest: Manifest, img: ImageEntry, cache_dir: Path,
 
 # ------------------------------------------------------- vendor patch
 # The Mefes vendor is generated on the user's PC from the vendor
-# image extracted from their own device, by the transformation
+# image fetched/extracted for them, by the transformation
 # rules below.  No vendor-derived byte fragments are distributed:
 # the only embedded texts are Mefes' own SELinux appends.  The
 # rules reproduce the verified vendor-mefes13-v4 image byte for
@@ -800,8 +814,9 @@ def _transform_vendor(data: bytearray) -> None:
 def apply_vendor_patch(src: Path, dest: Path) -> Path:
     """Generate the Mefes vendor from an extracted vendor image.
 
-    The proprietary vendor content comes from the user's own
-    device and is never redistributed; only the transformation
+    The proprietary vendor content comes from the official
+    PixelTouch package or the user's own device and is never
+    redistributed by Mefes; only the transformation
     rules above are distributed.  Unknown base SHA -> refuse.
     The result is kept only on an exact target SHA-256 match.
     """
@@ -824,15 +839,470 @@ def extracted_image_path(img: ImageEntry, cache_dir: Path) -> Path:
     return Path(cache_dir) / "extracted" / Path(img.file).name
 
 
+# ------------------------------------------------- PixelTouch fetch
+# vendor/vbmeta are NOT distributed by Mefes.  Acquisition order
+# (approved 2027-01-02): valid cache -> fetch only the two needed
+# entries from the official PixelTouch v3.0.0 (EOS) Next package
+# on GitHub Releases -> extract from the user's own device.
+# The PixelTouch release is archived/EOS and may disappear; any
+# fetch failure falls through to device extraction, never to a
+# dead end and never to flashing unverified bytes.  Everything
+# fetched is pinned by size + SHA-256 below and lands only in the
+# per-user ROM cache (extracted/), outside the publish tree.
+#
+# vbmeta identity, verified 2027-01-02: the package vbmeta.img
+# SHA-256 below is exactly the manifest vbmeta sha256 and its
+# only accepted_extract_sha256, i.e. byte-identical to the stock
+# vbmeta this installer already flashes with NO options (never
+# --disable-verity/--disable-verification).  The package vendor
+# SHA-256 is an approved conversion base (VENDOR_BASE_SHA256).
+PIXELTOUCH_PACKAGE_URL = (
+    "https://github.com/CPadPixelTouch/PixelTouch/releases/"
+    "download/v3.0.0/"
+    "PixelTouch_Next_pixeltouch_rabbithouse_v3.0.0-20261102.zip")
+PIXELTOUCH_PACKAGE_SIZE = 1178485051
+PIXELTOUCH_PACKAGE_SHA256 = (
+    "e3661416999251953dce7ea825a3c55dad421022e1085aedbfb9b1eb98cdb530")
+PIXELTOUCH_ENTRIES = {
+    "vendor": {
+        "entry": "Next/files/imgs/vendor.img",
+        "size": 891289600,
+        "compressed_size": 441502199,
+        "sha256": ("208029f309340b447e08f7eee98fa4e5934be12414e"
+                   "ac5757097bcb6026e0f05"),
+    },
+    "vbmeta": {
+        "entry": "Next/files/imgs/vbmeta.img",
+        "size": 11796480,
+        "compressed_size": 16176,
+        "sha256": ("575c93b64a8df94e952b28b493802edf6e9dc606420515"
+                   "1d39bf2fbe1ef9544f"),
+    },
+}
+
+
+class _RangeUnsupported(Exception):
+    """Server ignored the Range header (200 instead of 206)."""
+
+
+def _pixeltouch_compatible(img: ImageEntry, entries=None) -> bool:
+    """True only if the pinned package entry matches this manifest.
+
+    Checked before any network or status output, so a manifest the
+    pinned EOS package does not match keeps the old device-only
+    behaviour untouched.
+    """
+    entries = PIXELTOUCH_ENTRIES if entries is None else entries
+    spec = entries.get(img.partition)
+    if not spec or img.source != "device":
+        return False
+    if img.size != spec["size"]:
+        return False
+    accepted = [d.lower() for d in img.accepted_extract_sha256]
+    if spec["sha256"].lower() not in accepted + [img.sha256.lower()]:
+        return False
+    if img.partition == "vendor" and \
+            spec["sha256"].lower() not in VENDOR_BASE_SHA256 and \
+            entries is PIXELTOUCH_ENTRIES:
+        return False
+    return True
+
+
+def _http_open(opener, url, timeout, range_header=""):
+    import urllib.request
+    headers = {"User-Agent": "MefesTools/1.0"}
+    if range_header:
+        headers["Range"] = range_header
+    req = urllib.request.Request(url, headers=headers)
+    return opener(req, timeout=timeout)
+
+
+def _resp_status(resp) -> int:
+    status = getattr(resp, "status", None)
+    if status is None and hasattr(resp, "getcode"):
+        status = resp.getcode()
+    return int(status or 200)
+
+
+def _range_get(opener, url, start, end, timeout, stats,
+               package_size, sink=None):
+    """GET bytes start..end inclusive; stream to sink or return bytes.
+
+    Redirects are followed by the opener (GitHub release assets
+    redirect to signed storage); the final URL is not pinned, the
+    bytes are, by the SHA-256 checks after this.  A 200 answer
+    means Range was ignored: raise _RangeUnsupported without
+    reading the body, so the caller can do one deliberate full
+    download instead of silently eating 1.18 GB here.
+    """
+    resp = _http_open(opener, url, timeout,
+                      range_header=f"bytes={start}-{end}")
+    with resp:
+        status = _resp_status(resp)
+        if status == 200:
+            raise _RangeUnsupported(f"range ignored for {start}-{end}")
+        if status != 206:
+            raise ValueError(f"HTTP {status} for range {start}-{end}")
+        content_range = ""
+        try:
+            content_range = resp.headers.get("Content-Range") or ""
+        except Exception:
+            pass
+        if content_range:
+            m = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)",
+                             content_range.strip())
+            if not m or int(m.group(1)) != start \
+                    or int(m.group(2)) != end \
+                    or (m.group(3) != "*"
+                        and int(m.group(3)) != package_size):
+                raise ValueError(
+                    f"Content-Range不一致: {content_range}")
+        want = end - start + 1
+        got = 0
+        chunks = []
+        while got < want:
+            buf = resp.read(min(1024 * 1024, want - got))
+            if not buf:
+                break
+            got += len(buf)
+            if stats is not None:
+                stats["transferred"] = stats.get("transferred", 0) + len(buf)
+            if sink is not None:
+                sink(buf)
+            else:
+                chunks.append(buf)
+        if got != want:
+            raise ValueError(
+                f"転送が途中で切れました ({got}/{want} bytes)")
+        return b"".join(chunks)
+
+
+def _zip_central_directory(opener, url, package_size, timeout, stats):
+    """Locate zip entries via tail + central-directory range GETs."""
+    tail_len = min(package_size, 65557)  # EOCD (22) + max comment
+    tail = _range_get(opener, url, package_size - tail_len,
+                      package_size - 1, timeout, stats, package_size)
+    eocd = None
+    pos = len(tail)
+    while True:
+        pos = tail.rfind(b"PK\x05\x06", 0, pos)
+        if pos < 0:
+            break
+        if pos + 22 <= len(tail):
+            comment_len = struct.unpack_from("<H", tail, pos + 20)[0]
+            if pos + 22 + comment_len == len(tail):
+                eocd = pos
+                break
+    if eocd is None:
+        raise ValueError("zipの終端情報が見つかりません")
+    (_sig, _disk, _cd_disk, _count_disk, count, cd_size,
+     cd_offset, _comment) = struct.unpack_from("<IHHHHIIH", tail, eocd)
+    if cd_offset + cd_size > package_size - tail_len + eocd:
+        raise ValueError("zipの目次位置が想定と違います")
+    cd = _range_get(opener, url, cd_offset, cd_offset + cd_size - 1,
+                    timeout, stats, package_size)
+    entries = {}
+    off = 0
+    for _ in range(count):
+        if off + 46 > len(cd) or cd[off:off + 4] != b"PK\x01\x02":
+            raise ValueError("zipの目次形式が想定と違います")
+        fields = struct.unpack_from("<IHHHHHHIIIHHHHHII", cd, off)
+        (_sig, _made, _need, _flags, method, _mtime, _mdate, _crc,
+         comp_size, raw_size, name_len, extra_len, comment_len,
+         _disk_no, _int_attr, _ext_attr, local_offset) = fields
+        name = cd[off + 46:off + 46 + name_len].decode(
+            "utf-8", "replace")
+        entries[name] = {
+            "method": method, "compressed_size": comp_size,
+            "size": raw_size, "local_offset": local_offset,
+        }
+        off += 46 + name_len + extra_len + comment_len
+    return entries
+
+
+def _write_fetched_entry(img, spec, cache_dir, write_chunks) -> Path:
+    """Run write_chunks(sink) into extracted/, SHA-gate, atomic keep."""
+    dest = extracted_image_path(img, Path(cache_dir))
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if _file_matches(dest, spec["sha256"], spec["size"]):
+        return dest
+    tmp = dest.with_suffix(dest.suffix + f".{os.getpid()}.part")
+    digest = hashlib.sha256()
+    written = [0]
+
+    def sink(buf):
+        fh.write(buf)
+        digest.update(buf)
+        written[0] += len(buf)
+
+    try:
+        with tmp.open("wb") as fh:
+            write_chunks(sink)
+        if written[0] != spec["size"] \
+                or digest.hexdigest() != spec["sha256"].lower():
+            raise ValueError(
+                f"{img.partition}: 取得したイメージのSHA-256が"
+                f"想定と違うため破棄しました ({digest.hexdigest()})")
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def _fetch_pixeltouch_range(imgs, cache_dir, opener, url,
+                            package_size, entries, progress, status,
+                            timeout, stats):
+    import zlib
+    directory = _zip_central_directory(
+        opener, url, package_size, timeout, stats)
+    total_comp = sum(entries[i.partition]["compressed_size"]
+                     for i in imgs)
+    done_comp = [0]
+    last_pct = [-1]
+
+    def note(partition, raw_done, raw_size, comp_done):
+        if progress:
+            progress(partition, raw_done, raw_size, "取得")
+        if status and total_comp:
+            pct = int(100 * comp_done / total_comp)
+            if pct != last_pct[0]:
+                last_pct[0] = pct
+                status(f"{'/'.join(i.partition for i in imgs)}を"
+                       f"取得しています… {pct}%")
+
+    got = {}
+    for img in imgs:
+        spec = entries[img.partition]
+        dest = extracted_image_path(img, Path(cache_dir))
+        if _file_matches(dest, spec["sha256"], spec["size"]):
+            done_comp[0] += spec["compressed_size"]
+            got[img.partition] = dest
+            continue
+        info = directory.get(spec["entry"])
+        if info is None:
+            raise ValueError(f"zip内に{spec['entry']}がありません")
+        if info["size"] != spec["size"] \
+                or info["compressed_size"] != spec["compressed_size"] \
+                or info["method"] not in (0, 8):
+            raise ValueError(
+                f"{img.partition}: zip内のサイズ/形式が想定と違います")
+        header = _range_get(opener, url, info["local_offset"],
+                            info["local_offset"] + 29, timeout, stats,
+                            package_size)
+        if header[:4] != b"PK\x03\x04":
+            raise ValueError(f"{img.partition}: zip形式が想定と違います")
+        (_sig, _need, _flags, method, _mtime, _mdate, _crc,
+         _comp, _raw, name_len, extra_len) = struct.unpack(
+            "<IHHHHHIIIHH", header)
+        name_at = info["local_offset"] + 30
+        name = _range_get(opener, url, name_at,
+                          name_at + name_len - 1, timeout, stats,
+                          package_size).decode("utf-8", "replace")
+        if name != spec["entry"] or method != info["method"]:
+            raise ValueError(f"{img.partition}: zip内の名前が違います")
+        data_at = name_at + name_len + extra_len
+        data_end = data_at + spec["compressed_size"] - 1
+        if data_end >= package_size:
+            raise ValueError(f"{img.partition}: zip内の位置が違います")
+        raw_done = [0]
+        comp_done = [0]
+
+        def write_chunks(sink, img=img, spec=spec, method=method,
+                         data_at=data_at, data_end=data_end,
+                         raw_done=raw_done, comp_done=comp_done):
+            inflater = zlib.decompressobj(-15) if method == 8 else None
+
+            def feed(buf):
+                comp_done[0] += len(buf)
+                out = inflater.decompress(buf) if inflater else buf
+                if out:
+                    raw_done[0] += len(out)
+                    sink(out)
+                note(img.partition, raw_done[0], spec["size"],
+                     done_comp[0] + comp_done[0])
+
+            _range_get(opener, url, data_at, data_end, timeout, stats,
+                       package_size, sink=feed)
+            if inflater is not None:
+                tail = inflater.flush()
+                if tail:
+                    raw_done[0] += len(tail)
+                    sink(tail)
+                if not inflater.eof or inflater.unused_data:
+                    raise ValueError(
+                        f"{img.partition}: 展開が完了しませんでした")
+
+        got[img.partition] = _write_fetched_entry(
+            img, spec, cache_dir, write_chunks)
+        done_comp[0] += spec["compressed_size"]
+        note(img.partition, spec["size"], spec["size"], done_comp[0])
+    if stats is not None:
+        stats["range"] = True
+    return got
+
+
+def _fetch_pixeltouch_full(imgs, cache_dir, opener, url, package_size,
+                           package_sha256, entries, progress, status,
+                           timeout, stats):
+    """Range refused: one full package download, extract 2 entries,
+    delete the package.  Package size + SHA-256 are pinned too."""
+    import zipfile
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tmp = cache_dir / f"pixeltouch-package.{os.getpid()}.part"
+    names = "/".join(i.partition for i in imgs)
+    try:
+        resp = _http_open(opener, url, timeout)
+        with resp, tmp.open("wb") as fh:
+            if _resp_status(resp) != 200:
+                raise ValueError(f"HTTP {_resp_status(resp)}")
+            done = 0
+            last_pct = -1
+            while True:
+                buf = resp.read(1024 * 1024)
+                if not buf:
+                    break
+                fh.write(buf)
+                done += len(buf)
+                if stats is not None:
+                    stats["transferred"] = \
+                        stats.get("transferred", 0) + len(buf)
+                if progress:
+                    progress(imgs[0].partition, done, package_size,
+                             "取得")
+                if status and package_size:
+                    pct = int(100 * done / package_size)
+                    if pct != last_pct:
+                        last_pct = pct
+                        status(f"{names}を取得しています… {pct}%")
+        if tmp.stat().st_size != package_size \
+                or sha256_file(tmp) != package_sha256.lower():
+            raise ValueError(
+                "PixelTouchパッケージのSHA-256が想定と違うため"
+                "破棄しました")
+        got = {}
+        with zipfile.ZipFile(tmp) as zf:
+            for img in imgs:
+                spec = entries[img.partition]
+                info = zf.getinfo(spec["entry"])
+                if info.file_size != spec["size"] \
+                        or info.compress_size != spec["compressed_size"]:
+                    raise ValueError(
+                        f"{img.partition}: zip内のサイズが想定と違います")
+
+                def write_chunks(sink, img=img, spec=spec, zf=zf):
+                    done = 0
+                    with zf.open(spec["entry"]) as src:
+                        while True:
+                            buf = src.read(1024 * 1024)
+                            if not buf:
+                                break
+                            done += len(buf)
+                            sink(buf)
+                            if progress:
+                                progress(img.partition, done,
+                                         spec["size"], "取得")
+
+                got[img.partition] = _write_fetched_entry(
+                    img, spec, cache_dir, write_chunks)
+        if stats is not None:
+            stats["range"] = False
+        return got
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def fetch_pixeltouch_images(imgs, cache_dir, progress=None,
+                            status=None, opener=None, timeout=60,
+                            url=None, entries=None,
+                            package_size=None, package_sha256=None,
+                            stats=None) -> dict[str, Path]:
+    """Fetch vendor/vbmeta entries from the PixelTouch EOS package.
+
+    Range-fetch only the needed zip entries; if the server ignores
+    Range, fall back to one pinned full-package download.  Raises
+    on any mismatch; callers fall through to device extraction.
+    Returned paths are the extracted/ cache copies (vendor still
+    needs resolve_image's local conversion + target SHA gate).
+    """
+    import urllib.request
+    entries = PIXELTOUCH_ENTRIES if entries is None else entries
+    url = PIXELTOUCH_PACKAGE_URL if url is None else url
+    package_size = (PIXELTOUCH_PACKAGE_SIZE if package_size is None
+                    else package_size)
+    package_sha256 = (PIXELTOUCH_PACKAGE_SHA256
+                      if package_sha256 is None else package_sha256)
+    opener = opener or urllib.request.urlopen
+    imgs = [i for i in imgs if _pixeltouch_compatible(i, entries)]
+    if not imgs:
+        raise ValueError("PixelTouch取得の対象がありません")
+    # Valid cache first: no network at all when already present.
+    if all(_file_matches(extracted_image_path(i, Path(cache_dir)),
+                         entries[i.partition]["sha256"],
+                         entries[i.partition]["size"]) for i in imgs):
+        return {i.partition: extracted_image_path(i, Path(cache_dir))
+                for i in imgs}
+    if status:
+        status(f"{'/'.join(i.partition for i in imgs)}を"
+               "取得しています… 0%")
+    try:
+        return _fetch_pixeltouch_range(
+            imgs, cache_dir, opener, url, package_size, entries,
+            progress, status, timeout, stats)
+    except _RangeUnsupported:
+        return _fetch_pixeltouch_full(
+            imgs, cache_dir, opener, url, package_size,
+            package_sha256, entries, progress, status, timeout, stats)
+
+
+def _try_pixeltouch_fetch(manifest, missing, resolved, base_dir,
+                          cache_dir, progress, say, opener=None,
+                          entries=None, url=None, package_size=None,
+                          package_sha256=None):
+    """Cache-miss step 2 of 3.  Returns partitions now resolved.
+
+    Silent no-op when the pinned package does not match this
+    manifest; on fetch/resolve failure, says so on screen and
+    returns what it got (possibly nothing) so the caller proceeds
+    to device extraction for the rest.
+    """
+    targets = [i for i in missing
+               if _pixeltouch_compatible(i, entries)]
+    if not targets:
+        return set()
+    try:
+        fetch_pixeltouch_images(
+            targets, cache_dir, progress=progress, status=say,
+            opener=opener, url=url, entries=entries,
+            package_size=package_size, package_sha256=package_sha256)
+    except Exception:
+        say("PixelTouch公式から取得できませんでした。"
+            "端末から取り出します…")
+        return set()
+    done = set()
+    for img in targets:
+        try:
+            resolved[img.partition] = resolve_image(
+                manifest, img, base_dir, cache_dir, progress=progress)
+            done.add(img.partition)
+        except Exception:
+            say("PixelTouch公式から取得できませんでした。"
+                "端末から取り出します…")
+    return done
+
+
 def resolve_image(manifest: Manifest, img: ImageEntry, base_dir: Path,
                   cache_dir: Path, fetch: bool = False,
                   progress=None) -> Path:
     """Bundled (SHA match) > cache (SHA match) > release download.
 
-    Device-source images (vendor/vbmeta) are never downloaded: only a
-    bundled copy or an exact-match extraction from the user's device
-    is accepted. A known pre-patch extraction is reported as such and
-    is never returned for flashing.
+    Device-source images (vendor/vbmeta) are never in a Mefes
+    release: only a bundled copy or an exact-match cached copy
+    (PixelTouch fetch or device extraction, see
+    ensure_device_images) is accepted. A known pre-patch vendor
+    base is converted locally; unknown bytes are never returned
+    for flashing.
     """
     bundled = Path(base_dir) / img.file
     if _file_matches(bundled, img.sha256, img.size,
@@ -884,8 +1354,9 @@ def resolve_image(manifest: Manifest, img: ImageEntry, base_dir: Path,
                 "端末のバージョンが対応外の可能性があります"
                 f" ({digest})")
         raise FileNotFoundError(
-            f"{img.partition}: まだありません。端末をUSBでつないで"
-            "「ファイルを確認する」を押すと、端末から自動で取り出します"
+            f"{img.partition}: まだありません。"
+            "「ファイルを確認する」を押すと、PixelTouch公式から"
+            "取得します。取得できない場合は端末から自動で取り出します"
             "（取り出しにはroot化済みかリカバリ状態が必要です）")
     raise FileNotFoundError(f"{img.partition}: ファイルがありません ({bundled})")
 
@@ -1025,21 +1496,34 @@ def _extract_failure_message(names: str, error: Exception) -> str:
 def ensure_device_image(manifest: Manifest, img: ImageEntry,
                         base_dir: Path, cache_dir: Path,
                         adb: str = "", serial: str = "",
-                        progress=None, popen=None) -> Path:
-    """Resolve a device-source image, extracting from the connected
-    device automatically when it is not on this PC yet.
-
-    This is the public-package path: vendor/vbmeta are not
-    distributed, so the first verify on a fresh PC pulls them from
-    the user's own device (rooted Mefes via Magisk su, or recovery),
-    then resolve_image SHA-checks / vendor-patches as usual.
+                        progress=None, popen=None, status=None,
+                        pixeltouch_opener=None, pixeltouch_entries=None,
+                        pixeltouch_url=None,
+                        pixeltouch_package_size=None,
+                        pixeltouch_package_sha256=None) -> Path:
+    """Resolve a device-source image in acquisition order: valid
+    cache -> PixelTouch official package fetch -> extraction from
+    the connected device.  vendor/vbmeta are not distributed by
+    Mefes; resolve_image SHA-checks / vendor-patches as usual.
     """
     try:
         return resolve_image(manifest, img, base_dir, cache_dir,
                              progress=progress)
     except (FileNotFoundError, ValueError):
-        if not adb or not serial:
-            raise
+        pass
+    resolved: dict[str, Path] = {}
+    done = _try_pixeltouch_fetch(
+        manifest, [img], resolved, base_dir, cache_dir, progress,
+        status or (lambda m: None), opener=pixeltouch_opener,
+        entries=pixeltouch_entries, url=pixeltouch_url,
+        package_size=pixeltouch_package_size,
+        package_sha256=pixeltouch_package_sha256)
+    if img.partition in done:
+        return resolved[img.partition]
+    if not adb or not serial:
+        # Re-raise the resolve error (next action in its text).
+        return resolve_image(manifest, img, base_dir, cache_dir,
+                             progress=progress)
     extract_device_image(adb, img, cache_dir, serial=serial,
                          popen=popen, progress=progress)
     return resolve_image(manifest, img, base_dir, cache_dir,
@@ -1329,9 +1813,14 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
                          bootseq_mod=None,
                          install_drivers=None,
                          driver_failure_hint="",
-                         recovery_wait=RECOVERY_WAIT_SECONDS
+                         recovery_wait=RECOVERY_WAIT_SECONDS,
+                         pixeltouch_opener=None,
+                         pixeltouch_entries=None, pixeltouch_url=None,
+                         pixeltouch_package_size=None,
+                         pixeltouch_package_sha256=None
                          ) -> dict[str, Path]:
-    """Resolve vendor/vbmeta, extracting from the device if missing.
+    """Resolve vendor/vbmeta: valid cache -> PixelTouch official
+    package fetch -> extraction from the device if still missing.
 
     Extraction always happens in recovery (root shell on
     TAB-A05-BA1, uid0/permissive confirmed 2026-12-31), then a
@@ -1373,6 +1862,16 @@ def ensure_device_images(manifest: Manifest, imgs, base_dir: Path,
             missing.append(img)
     if not missing:
         return resolved
+    fetched = _try_pixeltouch_fetch(
+        manifest, missing, resolved, base_dir, cache_dir, progress,
+        say, opener=pixeltouch_opener, entries=pixeltouch_entries,
+        url=pixeltouch_url, package_size=pixeltouch_package_size,
+        package_sha256=pixeltouch_package_sha256)
+    if fetched:
+        missing = [i for i in missing
+                   if i.partition not in fetched]
+        if not missing:
+            return resolved
     names = "/".join(i.partition for i in missing)
     run = runner or (lambda cmd: _run(cmd))
     if device_mode not in ("adb", "recovery"):
